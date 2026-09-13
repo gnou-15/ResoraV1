@@ -11,6 +11,11 @@ import urllib.error
 import json
 import sys
 
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+if hasattr(sys.stderr, "reconfigure"):
+    sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+
 TARGET_URL = sys.argv[1] if len(sys.argv) > 1 else "http://localhost/lb-health"
 CONCURRENT_USERS = int(sys.argv[2]) if len(sys.argv) > 2 else 50
 TOTAL_REQUESTS = int(sys.argv[3]) if len(sys.argv) > 3 else 200
