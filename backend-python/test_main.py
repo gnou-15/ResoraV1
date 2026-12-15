@@ -31,11 +31,11 @@ with patch.dict("os.environ", {"SUPABASE_SERVICE_ROLE_KEY": "", "GROQ_API_KEY": 
     _main_module._supabase_client = None
 
 from main import (
+    _AUTH_TOKEN_CACHE,
     MAX_UPLOADS_PER_DAY,
     PARSED_PDF_CACHE,
     RATE_LIMIT_STORE,
     RATE_LIMIT_WINDOW_SECONDS,
-    _AUTH_TOKEN_CACHE,
     app,
     detect_profession_from_text,
     parse_resume_fields,
