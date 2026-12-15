@@ -8,6 +8,7 @@ import re
 import os
 import json
 import io
+import base64
 # pyrefly: ignore [missing-import]
 import time
 import hashlib
@@ -27,11 +28,16 @@ load_dotenv()
 app = FastAPI()
 
 # ── Rate Limit Config ─────────────────────────────────────────────────────────
-MAX_UPLOADS_PER_WEEK = 3
-RATE_LIMIT_WINDOW_SECONDS = 7 * 24 * 60 * 60  # 7 days (1 week)
+MAX_UPLOADS_PER_DAY = 2
+RATE_LIMIT_WINDOW_SECONDS = 24 * 60 * 60  # 24 hours (1 day rolling window)
 
 # In-memory fallback store (used when Supabase is not configured / unreachable)
+# Keys are namespaced as "ip:<ip>" and "account:<user_id>"
 RATE_LIMIT_STORE: Dict[str, List[float]] = {}
+
+# Short-lived cache for verified Supabase JWTs: token_sha256 -> (user_id, expires_epoch)
+_AUTH_TOKEN_CACHE: Dict[str, tuple[str, float]] = {}
+_AUTH_TOKEN_CACHE_TTL = 300  # 5 minutes
 
 # SHA-256 Parse Cache (still in-memory — this is fine, it's just a speed cache)
 PARSED_PDF_CACHE: Dict[str, Dict[str, Any]] = {}
@@ -62,149 +68,303 @@ def get_client_ip(request: Request) -> str:
         return real_ip.strip()
     return request.client.host if request.client else "unknown"
 
+def _decode_jwt_payload_unverified(token: str) -> Optional[Dict[str, Any]]:
+    """Decode the payload segment of a JWT without signature verification."""
+    try:
+        parts = token.split(".")
+        if len(parts) != 3:
+            return None
+        payload_b64 = parts[1]
+        padding = "=" * (-len(payload_b64) % 4)
+        decoded = base64.urlsafe_b64decode(payload_b64 + padding)
+        data = json.loads(decoded.decode("utf-8"))
+        return data if isinstance(data, dict) else None
+    except Exception:
+        return None
+
+def get_authenticated_user_id(request: Request) -> Optional[str]:
+    """
+    Extract the authenticated Supabase user ID from `Authorization: Bearer <jwt>`.
+    - When Supabase is configured, the token is cryptographically verified via Supabase Auth
+      (and cached briefly in memory to keep status checks fast).
+    - When Supabase is NOT configured (e.g. offline/unit tests), the JWT `sub` claim is read
+      so account-level rate limiting can still be tested deterministically.
+    Returns None for anonymous/guest requests or invalid tokens.
+    """
+    auth_header = request.headers.get("authorization") or ""
+    if not auth_header.lower().startswith("bearer "):
+        return None
+    token = auth_header[7:].strip()
+    if not token:
+        return None
+
+    now = time.time()
+    token_hash = hashlib.sha256(token.encode("utf-8")).hexdigest()
+    cached = _AUTH_TOKEN_CACHE.get(token_hash)
+    if cached and cached[1] > now:
+        return cached[0]
+
+    if _supabase_client is not None:
+        try:
+            user_resp = _supabase_client.auth.get_user(token)
+            user_obj = getattr(user_resp, "user", None)
+            user_id = getattr(user_obj, "id", None) if user_obj else None
+            if user_id:
+                payload = _decode_jwt_payload_unverified(token) or {}
+                jwt_exp = float(payload.get("exp", now + _AUTH_TOKEN_CACHE_TTL))
+                cache_until = min(now + _AUTH_TOKEN_CACHE_TTL, jwt_exp)
+                if len(_AUTH_TOKEN_CACHE) >= 1000:
+                    _AUTH_TOKEN_CACHE.clear()
+                _AUTH_TOKEN_CACHE[token_hash] = (str(user_id), cache_until)
+                return str(user_id)
+        except Exception as e:
+            print(f"⚠️  [AUTH] Failed to verify Bearer token with Supabase: {e}")
+        return None
+
+    # Offline / test fallback when Supabase client is unavailable
+    payload = _decode_jwt_payload_unverified(token)
+    if payload:
+        sub = payload.get("sub")
+        exp = payload.get("exp")
+        if sub and (exp is None or float(exp) > now):
+            return str(sub)
+    return None
+
 def _hash_ip(ip: str) -> str:
     """SHA-256 hash the IP so we never store raw IPs in Supabase."""
     return hashlib.sha256(ip.encode("utf-8")).hexdigest()
 
+def _hash_account(user_id: str) -> str:
+    """Namespaced SHA-256 hash of a user ID so it never collides with IP hashes in ip_rate_limits."""
+    return hashlib.sha256(f"account:{user_id}".encode("utf-8")).hexdigest()
+
 def _get_cutoff_iso() -> str:
-    """ISO 8601 timestamp for exactly one week ago (UTC), used in Supabase queries."""
+    """ISO 8601 timestamp for exactly 24 hours ago (UTC), used in Supabase queries."""
     cutoff = datetime.now(timezone.utc) - timedelta(seconds=RATE_LIMIT_WINDOW_SECONDS)
     return cutoff.isoformat()
 
-# ── Supabase-backed rate limit ────────────────────────────────────────────────
+def _compute_bucket_reset_seconds(valid_timestamps: List[float], now: float) -> int:
+    """Seconds until a limited bucket drops below MAX_UPLOADS_PER_DAY."""
+    if len(valid_timestamps) < MAX_UPLOADS_PER_DAY:
+        return 0
+    # The MAX_UPLOADS_PER_DAY-th most recent upload must expire before count < MAX_UPLOADS_PER_DAY
+    sorted_desc = sorted(valid_timestamps, reverse=True)
+    blocking_ts = sorted_desc[MAX_UPLOADS_PER_DAY - 1]
+    return max(0, int((blocking_ts + RATE_LIMIT_WINDOW_SECONDS) - now))
 
-def _supabase_check_and_record(ip_hash: str) -> Dict[str, Any]:
+def _format_reset_duration(reset_seconds: int) -> str:
+    """Human-friendly remaining wait string for 429 error details."""
+    if reset_seconds <= 60:
+        return "less than a minute"
+    hours, rem = divmod(reset_seconds, 3600)
+    minutes = (rem + 59) // 60
+    if minutes == 60:
+        hours += 1
+        minutes = 0
+    if hours > 0 and minutes > 0:
+        return f"{hours}h {minutes}m"
+    if hours > 0:
+        return f"{hours}h"
+    return f"{minutes}m"
+
+def _evaluate_rate_limit_buckets(
+    ip_timestamps: List[float],
+    account_timestamps: Optional[List[float]],
+    now: float,
+) -> Dict[str, Any]:
     """
-    Query Supabase for the number of uploads from this IP in the past week.
-    If under limit, insert a new row. If at/over limit, raise 429.
-    Returns dict with usedUploads, remainingUploads, isRateLimited, resetSeconds.
+    Evaluate both IP and Account (if signed in) 24-hour rolling windows.
+    Enforces a strict maximum of MAX_UPLOADS_PER_DAY (2) per account AND per IP address.
     """
-    cutoff = _get_cutoff_iso()
-    # Fetch existing upload timestamps for this IP within the window
-    response = (
-        _supabase_client.table("ip_rate_limits")
-        .select("uploaded_at")
-        .eq("ip_hash", ip_hash)
-        .gte("uploaded_at", cutoff)
-        .execute()
+    cutoff_epoch = now - RATE_LIMIT_WINDOW_SECONDS
+    valid_ip = [t for t in ip_timestamps if t > cutoff_epoch]
+    valid_account = (
+        [t for t in account_timestamps if t > cutoff_epoch]
+        if account_timestamps is not None
+        else None
     )
-    rows = response.data or []
-    count = len(rows)
 
-    if count >= MAX_UPLOADS_PER_WEEK:
-        # Find when the oldest upload in the window will expire
-        timestamps_dt = [
-            datetime.fromisoformat(r["uploaded_at"].replace("Z", "+00:00"))
-            for r in rows
-        ]
-        oldest = min(timestamps_dt)
-        expires_at = oldest + timedelta(seconds=RATE_LIMIT_WINDOW_SECONDS)
-        reset_seconds = max(0, int((expires_at - datetime.now(timezone.utc)).total_seconds()))
-        raise HTTPException(
-            status_code=429,
-            detail="Rate limit exceeded: Maximum 3 resume uploads per week per IP address. Please try again later."
-        )
+    ip_used = len(valid_ip)
+    account_used = len(valid_account) if valid_account is not None else 0
+    ip_limited = ip_used >= MAX_UPLOADS_PER_DAY
+    account_limited = valid_account is not None and account_used >= MAX_UPLOADS_PER_DAY
 
-    # Under limit — record this upload
-    _supabase_client.table("ip_rate_limits").insert({"ip_hash": ip_hash}).execute()
-    used = count + 1
-    remaining = max(0, MAX_UPLOADS_PER_WEEK - used)
-    return {
-        "usedUploads": used,
-        "remainingUploads": remaining,
-        "isRateLimited": remaining <= 0,
-        "resetSeconds": 0,
-    }
+    effective_used = max(ip_used, account_used)
+    remaining = max(0, MAX_UPLOADS_PER_DAY - effective_used)
+    is_limited = ip_limited or account_limited
 
-def _supabase_get_status(ip_hash: str) -> Dict[str, Any]:
-    """Read-only quota check — does NOT insert a row."""
-    cutoff = _get_cutoff_iso()
-    response = (
-        _supabase_client.table("ip_rate_limits")
-        .select("uploaded_at")
-        .eq("ip_hash", ip_hash)
-        .gte("uploaded_at", cutoff)
-        .execute()
+    if ip_limited and account_limited:
+        limit_reason = "both"
+    elif account_limited:
+        limit_reason = "account"
+    elif ip_limited:
+        limit_reason = "ip"
+    else:
+        limit_reason = None
+
+    ip_reset = _compute_bucket_reset_seconds(valid_ip, now) if ip_limited else 0
+    account_reset = (
+        _compute_bucket_reset_seconds(valid_account, now)
+        if (valid_account is not None and account_limited)
+        else 0
     )
-    rows = response.data or []
-    count = len(rows)
-    remaining = max(0, MAX_UPLOADS_PER_WEEK - count)
-    is_limited = remaining <= 0
-    reset_seconds = 0
-    if is_limited and rows:
-        timestamps_dt = [
-            datetime.fromisoformat(r["uploaded_at"].replace("Z", "+00:00"))
-            for r in rows
-        ]
-        oldest = min(timestamps_dt)
-        expires_at = oldest + timedelta(seconds=RATE_LIMIT_WINDOW_SECONDS)
-        reset_seconds = max(0, int((expires_at - datetime.now(timezone.utc)).total_seconds()))
+    reset_seconds = max(ip_reset, account_reset) if is_limited else 0
+
     return {
-        "maxUploads": MAX_UPLOADS_PER_WEEK,
-        "usedUploads": count,
+        "maxUploads": MAX_UPLOADS_PER_DAY,
+        "windowHours": 24,
+        "usedUploads": effective_used,
         "remainingUploads": remaining,
         "isRateLimited": is_limited,
+        "limitScope": "account_and_ip" if valid_account is not None else "ip",
+        "limitReason": limit_reason,
+        "ipUsed": ip_used,
+        "accountUsed": account_used if valid_account is not None else None,
         "resetSeconds": reset_seconds,
     }
+
+def _raise_rate_limit_429(status: Dict[str, Any]) -> None:
+    """Raise a specific 429 HTTPException with Retry-After header."""
+    reason = status.get("limitReason")
+    reset_seconds = int(status.get("resetSeconds") or RATE_LIMIT_WINDOW_SECONDS)
+    wait_str = _format_reset_duration(reset_seconds)
+
+    if reason == "both":
+        scope_text = "per account and IP address"
+    elif reason == "account":
+        scope_text = "per account"
+    else:
+        scope_text = "per IP address"
+
+    raise HTTPException(
+        status_code=429,
+        detail=(
+            f"Daily upload limit reached: Maximum {MAX_UPLOADS_PER_DAY} resume uploads "
+            f"per 24 hours {scope_text}. Please try again in {wait_str}."
+        ),
+        headers={"Retry-After": str(reset_seconds)},
+    )
+
+# ── Supabase-backed rate limit ────────────────────────────────────────────────
+
+def _supabase_fetch_timestamps(keys: List[str]) -> Dict[str, List[float]]:
+    """Fetch 24-hour upload timestamps from Supabase ip_rate_limits for one or more hashed keys."""
+    cutoff = _get_cutoff_iso()
+    response = (
+        _supabase_client.table("ip_rate_limits")
+        .select("ip_hash, uploaded_at")
+        .in_("ip_hash", keys)
+        .gte("uploaded_at", cutoff)
+        .execute()
+    )
+    grouped: Dict[str, List[float]] = {k: [] for k in keys}
+    for row in (response.data or []):
+        key = row.get("ip_hash")
+        ts_str = row.get("uploaded_at")
+        if key in grouped and ts_str:
+            dt = datetime.fromisoformat(ts_str.replace("Z", "+00:00"))
+            grouped[key].append(dt.timestamp())
+    return grouped
+
+def _supabase_get_status(ip_hash: str, account_hash: Optional[str] = None) -> Dict[str, Any]:
+    """Read-only 24-hour quota check against Supabase (IP + optional account)."""
+    keys = [ip_hash] + ([account_hash] if account_hash else [])
+    grouped = _supabase_fetch_timestamps(keys)
+    now = time.time()
+    return _evaluate_rate_limit_buckets(
+        grouped[ip_hash],
+        grouped[account_hash] if account_hash else None,
+        now,
+    )
+
+def _supabase_check_and_record(ip_hash: str, account_hash: Optional[str] = None) -> Dict[str, Any]:
+    """
+    Check both IP and Account 24-hour quotas in Supabase.
+    If either is at/over MAX_UPLOADS_PER_DAY (2), raise 429.
+    Otherwise insert usage row(s) for IP (and Account if authenticated) and return updated status.
+    """
+    keys = [ip_hash] + ([account_hash] if account_hash else [])
+    grouped = _supabase_fetch_timestamps(keys)
+    now = time.time()
+    status = _evaluate_rate_limit_buckets(
+        grouped[ip_hash],
+        grouped[account_hash] if account_hash else None,
+        now,
+    )
+    if status["isRateLimited"]:
+        _raise_rate_limit_429(status)
+
+    rows_to_insert = [{"ip_hash": ip_hash}]
+    if account_hash:
+        rows_to_insert.append({"ip_hash": account_hash})
+    _supabase_client.table("ip_rate_limits").insert(rows_to_insert).execute()
+
+    grouped[ip_hash].append(now)
+    if account_hash:
+        grouped[account_hash].append(now)
+    return _evaluate_rate_limit_buckets(
+        grouped[ip_hash],
+        grouped[account_hash] if account_hash else None,
+        now,
+    )
 
 # ── In-memory fallback rate limit ─────────────────────────────────────────────
 
-def _memory_check_and_record(ip: str) -> Dict[str, Any]:
+def _memory_prune_key(store_key: str, now: float) -> List[float]:
+    cutoff_epoch = now - RATE_LIMIT_WINDOW_SECONDS
+    valid = [t for t in RATE_LIMIT_STORE.get(store_key, []) if t > cutoff_epoch]
+    if valid:
+        RATE_LIMIT_STORE[store_key] = valid
+    elif store_key in RATE_LIMIT_STORE:
+        del RATE_LIMIT_STORE[store_key]
+    return valid
+
+def _memory_get_status(ip: str, user_id: Optional[str] = None) -> Dict[str, Any]:
     now = time.time()
-    timestamps = RATE_LIMIT_STORE.get(ip, [])
-    valid_timestamps = [t for t in timestamps if now - t < RATE_LIMIT_WINDOW_SECONDS]
-    if len(valid_timestamps) >= MAX_UPLOADS_PER_WEEK:
-        oldest = min(valid_timestamps)
-        reset_seconds = max(0, int(RATE_LIMIT_WINDOW_SECONDS - (now - oldest)))
-        raise HTTPException(
-            status_code=429,
-            detail="Rate limit exceeded: Maximum 3 resume uploads per week per IP address. Please try again later."
-        )
-    valid_timestamps.append(now)
-    RATE_LIMIT_STORE[ip] = valid_timestamps
-    remaining = max(0, MAX_UPLOADS_PER_WEEK - len(valid_timestamps))
-    is_limited = remaining <= 0
-    reset_seconds = 0
-    if is_limited and valid_timestamps:
-        oldest = min(valid_timestamps)
-        reset_seconds = max(0, int(RATE_LIMIT_WINDOW_SECONDS - (now - oldest)))
-    return {
-        "usedUploads": len(valid_timestamps),
-        "remainingUploads": remaining,
-        "isRateLimited": is_limited,
-        "resetSeconds": reset_seconds,
-    }
+    ip_ts = _memory_prune_key(f"ip:{ip}", now)
+    account_ts = _memory_prune_key(f"account:{user_id}", now) if user_id else None
+    return _evaluate_rate_limit_buckets(ip_ts, account_ts, now)
 
-def _memory_get_status(ip: str) -> Dict[str, Any]:
+def _memory_check_and_record(ip: str, user_id: Optional[str] = None) -> Dict[str, Any]:
     now = time.time()
-    timestamps = RATE_LIMIT_STORE.get(ip, [])
-    valid_timestamps = [t for t in timestamps if now - t < RATE_LIMIT_WINDOW_SECONDS]
-    remaining = max(0, MAX_UPLOADS_PER_WEEK - len(valid_timestamps))
-    is_limited = remaining <= 0
-    reset_seconds = 0
-    if is_limited and valid_timestamps:
-        oldest = min(valid_timestamps)
-        reset_seconds = max(0, int(RATE_LIMIT_WINDOW_SECONDS - (now - oldest)))
-    return {
-        "maxUploads": MAX_UPLOADS_PER_WEEK,
-        "usedUploads": len(valid_timestamps),
-        "remainingUploads": remaining,
-        "isRateLimited": is_limited,
-        "resetSeconds": reset_seconds,
-    }
+    ip_key = f"ip:{ip}"
+    account_key = f"account:{user_id}" if user_id else None
 
-# ── Public interface (routes call these two functions) ────────────────────────
+    ip_ts = _memory_prune_key(ip_key, now)
+    account_ts = _memory_prune_key(account_key, now) if account_key else None
+    status = _evaluate_rate_limit_buckets(ip_ts, account_ts, now)
+    if status["isRateLimited"]:
+        _raise_rate_limit_429(status)
 
-def check_upload_rate_limit(ip: str) -> Dict[str, Any]:
-    """Check quota and record an upload. Raises 429 if limit exceeded."""
+    ip_ts.append(now)
+    RATE_LIMIT_STORE[ip_key] = ip_ts
+    if account_key is not None and account_ts is not None:
+        account_ts.append(now)
+        RATE_LIMIT_STORE[account_key] = account_ts
+
+    return _evaluate_rate_limit_buckets(ip_ts, account_ts, now)
+
+# ── Public interface (routes call these functions) ────────────────────────────
+
+def get_upload_rate_limit_status(ip: str, user_id: Optional[str] = None) -> Dict[str, Any]:
+    """Read-only quota check for IP and optional authenticated user_id."""
     if _supabase_client is not None:
         try:
-            return _supabase_check_and_record(_hash_ip(ip))
+            return _supabase_get_status(_hash_ip(ip), _hash_account(user_id) if user_id else None)
+        except Exception as e:
+            print(f"⚠️  [RATE-LIMIT] Supabase error on status check, falling back to in-memory: {e}")
+    return _memory_get_status(ip, user_id)
+
+def check_upload_rate_limit(ip: str, user_id: Optional[str] = None) -> Dict[str, Any]:
+    """Check quota and record an upload against IP (and account if signed in). Raises 429 if limit exceeded."""
+    if _supabase_client is not None:
+        try:
+            return _supabase_check_and_record(_hash_ip(ip), _hash_account(user_id) if user_id else None)
         except HTTPException:
             raise  # let 429s propagate
         except Exception as e:
             print(f"⚠️  [RATE-LIMIT] Supabase error, falling back to in-memory: {e}")
-    return _memory_check_and_record(ip)
+    return _memory_check_and_record(ip, user_id)
 
 def get_text_sha256(text: str) -> str:
     return hashlib.sha256(text.strip().encode('utf-8')).hexdigest()
@@ -216,6 +376,7 @@ app.add_middleware(
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
+    expose_headers=["Retry-After"],
 )
 
 @app.middleware("http")
@@ -235,14 +396,10 @@ def health_check():
 
 @app.get("/api/rate-limit-status")
 async def get_rate_limit_status(request: Request):
-    """Check remaining uploads for the requesting client IP without consuming quota."""
+    """Check remaining daily uploads (max 2/24h) for the requesting account and IP without consuming quota."""
     ip = get_client_ip(request)
-    if _supabase_client is not None:
-        try:
-            return _supabase_get_status(_hash_ip(ip))
-        except Exception as e:
-            print(f"⚠️  [RATE-LIMIT] Supabase error on status check, falling back to in-memory: {e}")
-    return _memory_get_status(ip)
+    user_id = get_authenticated_user_id(request)
+    return get_upload_rate_limit_status(ip, user_id)
 
 # --- Pydantic Data Models matching JS Resume schema ---
 
@@ -911,7 +1068,23 @@ def extract_text_from_file(filename: str, content: bytes) -> str:
         try:
             import docx
             doc = docx.Document(io.BytesIO(content))
-            extracted = "\n".join([p.text for p in doc.paragraphs if p.text])
+            parts = [p.text.strip() for p in doc.paragraphs if p.text and p.text.strip()]
+            # Also extract text from tables (common in formatted DOCX resumes)
+            for table in doc.tables:
+                for row in table.rows:
+                    row_cells = []
+                    seen_cell_ids = set()
+                    for cell in row.cells:
+                        cell_id = id(cell._tc)
+                        if cell_id in seen_cell_ids:
+                            continue
+                        seen_cell_ids.add(cell_id)
+                        cell_text = cell.text.strip()
+                        if cell_text:
+                            row_cells.append(cell_text)
+                    if row_cells:
+                        parts.append(" | ".join(row_cells))
+            extracted = clean_extracted_text("\n".join(parts))
             print(f"📄 Extracted {len(extracted)} characters from DOCX")
             return extracted
         except Exception as e:
@@ -1499,17 +1672,24 @@ async def parse_resume_endpoint(
 ):
     try:
         client_ip = get_client_ip(request)
-        rate_limit_info = check_upload_rate_limit(client_ip)
+        user_id = get_authenticated_user_id(request)
 
-        load_dotenv(override=True)
+        # 1. Fail fast BEFORE reading/parsing if account or IP already hit 2 uploads / 24h
+        pre_status = get_upload_rate_limit_status(client_ip, user_id)
+        if pre_status["isRateLimited"]:
+            _raise_rate_limit_429(pre_status)
+
         content = await file.read()
 
         if len(content) > 5 * 1024 * 1024:
             raise HTTPException(status_code=400, detail="File size exceeds the 5MB limit. Please upload a smaller PDF resume.")
 
-        extracted_text = extract_text_from_file(file.filename, content)
+        extracted_text = extract_text_from_file(file.filename or "resume.txt", content)
         if not extracted_text.strip():
             raise HTTPException(status_code=400, detail="Could not extract readable text from uploaded file.")
+
+        # 2. File is valid and readable — now atomically check & record 1 upload against IP + Account
+        rate_limit_info = check_upload_rate_limit(client_ip, user_id)
 
         text_hash = get_text_sha256(extracted_text)
         if text_hash in PARSED_PDF_CACHE:

@@ -12,23 +12,30 @@ Run with:
     pytest test_main.py -v
 """
 
+import base64
 import io
+import json
+import time
 from unittest.mock import patch
 
+import docx
 import pytest
 from fastapi.testclient import TestClient
 
-# Patch the Supabase client to None before importing the app so all rate limit
-# tests use the in-memory fallback path (no real Supabase connection needed).
-with patch.dict("os.environ", {"SUPABASE_SERVICE_ROLE_KEY": ""}):
+# Patch Supabase and Groq keys to empty before importing the app so unit tests
+# run fast and deterministically against the in-memory limiter and heuristic parser.
+with patch.dict("os.environ", {"SUPABASE_SERVICE_ROLE_KEY": "", "GROQ_API_KEY": ""}):
     import main as _main_module
 
     # Force the module-level client to None so tests always use in-memory
     _main_module._supabase_client = None
 
 from main import (
+    MAX_UPLOADS_PER_DAY,
     PARSED_PDF_CACHE,
     RATE_LIMIT_STORE,
+    RATE_LIMIT_WINDOW_SECONDS,
+    _AUTH_TOKEN_CACHE,
     app,
     detect_profession_from_text,
     parse_resume_fields,
@@ -37,14 +44,26 @@ from main import (
 client = TestClient(app)
 
 
+def _make_test_jwt(user_id: str) -> str:
+    """Create a minimal unsigned JWT with a `sub` claim for offline unit tests."""
+    header = base64.urlsafe_b64encode(json.dumps({"alg": "none"}).encode()).rstrip(b"=").decode()
+    payload = base64.urlsafe_b64encode(
+        json.dumps({"sub": user_id, "exp": int(time.time()) + 3600}).encode()
+    ).rstrip(b"=").decode()
+    return f"{header}.{payload}.sig"
+
+
 @pytest.fixture(autouse=True)
-def reset_in_memory_state():
-    """Reset the rate limiter and parse cache between every test so tests don't bleed state."""
+def reset_in_memory_state(monkeypatch):
+    """Reset the rate limiter, auth cache, and parse cache between every test."""
+    monkeypatch.setenv("GROQ_API_KEY", "")
     RATE_LIMIT_STORE.clear()
     PARSED_PDF_CACHE.clear()
+    _AUTH_TOKEN_CACHE.clear()
     yield
     RATE_LIMIT_STORE.clear()
     PARSED_PDF_CACHE.clear()
+    _AUTH_TOKEN_CACHE.clear()
 
 
 # ── Health Check ──────────────────────────────────────────────────────────────
@@ -248,28 +267,34 @@ def test_parse_resume_endpoint_rejects_oversized_file():
 
 
 def test_parse_resume_endpoint_rate_limit_daily():
-    """After 3 uploads from the same IP within the rate limit window, should get 429."""
-    for _ in range(3):
-        client.post(
+    """After 2 uploads from the same IP within 24 hours, the 3rd must return 429."""
+    for i in range(MAX_UPLOADS_PER_DAY):
+        res = client.post(
             "/api/parse-resume",
             files={"file": ("resume.txt", io.BytesIO(SAMPLE_TEXT_RESUME), "text/plain")},
         )
-    # 4th request from the same IP should be rate-limited
+        assert res.status_code == 200
+        rl = res.json()["rateLimit"]
+        assert rl["usedUploads"] == i + 1
+        assert rl["remainingUploads"] == MAX_UPLOADS_PER_DAY - (i + 1)
+
+    # 3rd request from the same IP should be rate-limited
     response = client.post(
         "/api/parse-resume",
         files={"file": ("resume.txt", io.BytesIO(SAMPLE_TEXT_RESUME), "text/plain")},
     )
     assert response.status_code == 429
-    assert "Maximum 3 resume uploads per week" in response.json().get("detail", "")
+    assert "Maximum 2 resume uploads per 24 hours" in response.json().get("detail", "")
+    assert int(response.headers.get("retry-after", "0")) > 0
 
 
 def test_parse_resume_endpoint_rate_limit_x_forwarded_for():
-    """Different client IPs via X-Forwarded-For header should have separate limits."""
+    """Different client IPs via X-Forwarded-For header should have separate daily limits."""
     headers_a = {"x-forwarded-for": "203.0.113.195, 10.0.0.1"}
     headers_b = {"x-forwarded-for": "198.51.100.42"}
 
-    # Use up IP A's 3 weekly uploads
-    for _ in range(3):
+    # Use up IP A's 2 daily uploads
+    for _ in range(2):
         res = client.post(
             "/api/parse-resume",
             files={"file": ("resume.txt", io.BytesIO(SAMPLE_TEXT_RESUME), "text/plain")},
@@ -277,13 +302,13 @@ def test_parse_resume_endpoint_rate_limit_x_forwarded_for():
         )
         assert res.status_code == 200
 
-    # 4th for IP A should be blocked
-    res_a_4 = client.post(
+    # 3rd for IP A should be blocked
+    res_a_3 = client.post(
         "/api/parse-resume",
         files={"file": ("resume.txt", io.BytesIO(SAMPLE_TEXT_RESUME), "text/plain")},
         headers=headers_a,
     )
-    assert res_a_4.status_code == 429
+    assert res_a_3.status_code == 429
 
     # IP B should still be allowed
     res_b_1 = client.post(
@@ -292,6 +317,191 @@ def test_parse_resume_endpoint_rate_limit_x_forwarded_for():
         headers=headers_b,
     )
     assert res_b_1.status_code == 200
+
+
+def test_parse_resume_rate_limit_blocks_same_account_across_ips():
+    """Switching IP addresses with the same account cannot bypass the 2/day limit."""
+    token_user_a = _make_test_jwt("user-uuid-alpha")
+    headers_ip1 = {
+        "x-forwarded-for": "203.0.113.10",
+        "authorization": f"Bearer {token_user_a}",
+    }
+    headers_ip2 = {
+        "x-forwarded-for": "198.51.100.99",
+        "authorization": f"Bearer {token_user_a}",
+    }
+
+    # Account Alpha uploads twice from IP 1
+    for _ in range(2):
+        res = client.post(
+            "/api/parse-resume",
+            files={"file": ("resume.txt", io.BytesIO(SAMPLE_TEXT_RESUME), "text/plain")},
+            headers=headers_ip1,
+        )
+        assert res.status_code == 200
+
+    # Same account on a brand-new IP 2 must be blocked by the account limit
+    res_blocked = client.post(
+        "/api/parse-resume",
+        files={"file": ("resume.txt", io.BytesIO(SAMPLE_TEXT_RESUME), "text/plain")},
+        headers=headers_ip2,
+    )
+    assert res_blocked.status_code == 429
+    assert "per account" in res_blocked.json().get("detail", "").lower()
+
+    # Status check for same account on IP 2 must also report rate limited
+    status_res = client.get("/api/rate-limit-status", headers=headers_ip2)
+    assert status_res.status_code == 200
+    status_data = status_res.json()
+    assert status_data["isRateLimited"] is True
+    assert status_data["remainingUploads"] == 0
+    assert status_data["limitReason"] == "account"
+
+
+def test_parse_resume_rate_limit_blocks_same_ip_across_accounts():
+    """Switching accounts or logging out on the same IP cannot bypass the 2/day limit."""
+    headers_user_a = {
+        "x-forwarded-for": "203.0.113.55",
+        "authorization": f"Bearer {_make_test_jwt('user-uuid-one')}",
+    }
+    headers_user_b = {
+        "x-forwarded-for": "203.0.113.55",
+        "authorization": f"Bearer {_make_test_jwt('user-uuid-two')}",
+    }
+    headers_guest = {"x-forwarded-for": "203.0.113.55"}
+
+    # User A uploads twice from IP 203.0.113.55
+    for _ in range(2):
+        res = client.post(
+            "/api/parse-resume",
+            files={"file": ("resume.txt", io.BytesIO(SAMPLE_TEXT_RESUME), "text/plain")},
+            headers=headers_user_a,
+        )
+        assert res.status_code == 200
+
+    # User B on the same IP must be blocked by IP limit
+    res_user_b = client.post(
+        "/api/parse-resume",
+        files={"file": ("resume.txt", io.BytesIO(SAMPLE_TEXT_RESUME), "text/plain")},
+        headers=headers_user_b,
+    )
+    assert res_user_b.status_code == 429
+    assert "per ip address" in res_user_b.json().get("detail", "").lower()
+
+    # Logged-out guest on the same IP must also be blocked
+    res_guest = client.post(
+        "/api/parse-resume",
+        files={"file": ("resume.txt", io.BytesIO(SAMPLE_TEXT_RESUME), "text/plain")},
+        headers=headers_guest,
+    )
+    assert res_guest.status_code == 429
+
+
+def test_invalid_uploads_do_not_consume_daily_quota():
+    """400 errors (oversized or empty files) should not burn one of the 2 daily upload slots."""
+    headers = {"x-forwarded-for": "192.0.2.88"}
+
+    # Empty file -> 400
+    res_empty = client.post(
+        "/api/parse-resume",
+        files={"file": ("empty.txt", io.BytesIO(b"   \n "), "text/plain")},
+        headers=headers,
+    )
+    assert res_empty.status_code == 400
+
+    # Oversized file -> 400
+    res_big = client.post(
+        "/api/parse-resume",
+        files={"file": ("big.txt", io.BytesIO(b"x" * (5 * 1024 * 1024 + 1)), "text/plain")},
+        headers=headers,
+    )
+    assert res_big.status_code == 400
+
+    # Quota should still be untouched at 2/2
+    status = client.get("/api/rate-limit-status", headers=headers).json()
+    assert status["remainingUploads"] == 2
+    assert status["usedUploads"] == 0
+
+
+def test_daily_quota_resets_after_24_hours():
+    """Uploads older than 24 hours expire and restore daily quota."""
+    ip = "192.0.2.99"
+    user_id = "user-uuid-reset"
+    headers = {
+        "x-forwarded-for": ip,
+        "authorization": f"Bearer {_make_test_jwt(user_id)}",
+    }
+    expired_ts = time.time() - RATE_LIMIT_WINDOW_SECONDS - 10
+    RATE_LIMIT_STORE[f"ip:{ip}"] = [expired_ts, expired_ts]
+    RATE_LIMIT_STORE[f"account:{user_id}"] = [expired_ts, expired_ts]
+
+    status = client.get("/api/rate-limit-status", headers=headers).json()
+    assert status["remainingUploads"] == 2
+    assert status["isRateLimited"] is False
+
+
+def test_parse_resume_endpoint_accepts_docx_file():
+    """Verify DOCX file upload (paragraphs + table cells) parses cleanly."""
+    doc = docx.Document()
+    doc.add_paragraph("Elena Cruz")
+    doc.add_paragraph("Software Engineer")
+    doc.add_paragraph("elena@example.com | +63 9171234567")
+    table = doc.add_table(rows=1, cols=2)
+    table.cell(0, 0).text = "SKILLS"
+    table.cell(0, 1).text = "Python, React, FastAPI, PostgreSQL"
+    buf = io.BytesIO()
+    doc.save(buf)
+
+    res = client.post(
+        "/api/parse-resume",
+        files={
+            "file": (
+                "resume.docx",
+                io.BytesIO(buf.getvalue()),
+                "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            )
+        },
+        headers={"x-forwarded-for": "192.0.2.120"},
+    )
+    assert res.status_code == 200
+    data = res.json()
+    assert data["success"] is True
+    assert data["profession"] == "it"
+    assert data["resume"]["personal"]["fullName"] == "Elena Cruz"
+    assert data["rateLimit"]["remainingUploads"] == 1
+
+
+def test_parse_resume_endpoint_accepts_pdf_file():
+    """Verify minimal valid PDF file upload extracts text and parses cleanly."""
+    # Minimal single-page PDF containing plain text stream
+    pdf_bytes = (
+        b"%PDF-1.4\n"
+        b"1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n"
+        b"2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj\n"
+        b"3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >> endobj\n"
+        b"4 0 obj << /Length 98 >> stream\n"
+        b"BT /F1 12 Tf 72 720 Td (Mark Rivera) Tj 0 -20 Td (Software Developer React Python) Tj ET\n"
+        b"endstream endobj\n"
+        b"5 0 obj << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> endobj\n"
+        b"xref\n0 6\n"
+        b"0000000000 65535 f \n"
+        b"0000000009 00000 n \n"
+        b"0000000058 00000 n \n"
+        b"0000000115 00000 n \n"
+        b"0000000241 00000 n \n"
+        b"0000000391 00000 n \n"
+        b"trailer << /Size 6 /Root 1 0 R >>\nstartxref\n461\n%%EOF\n"
+    )
+    res = client.post(
+        "/api/parse-resume",
+        files={"file": ("resume.pdf", io.BytesIO(pdf_bytes), "application/pdf")},
+        headers={"x-forwarded-for": "192.0.2.121"},
+    )
+    assert res.status_code == 200
+    data = res.json()
+    assert data["success"] is True
+    assert data["profession"] == "it"
+    assert "Mark Rivera" in data["resume"]["personal"]["fullName"]
 
 
 def test_parse_achievements_unwraps_multiline_bullets():
@@ -330,11 +540,13 @@ standard for high-impact competition pitches.
 
 
 def test_rate_limit_status_endpoint():
-    """Verify rate-limit-status returns correct quota and rate limited flag."""
+    """Verify rate-limit-status returns correct daily quota (2/24h) and rate limited flag."""
     ip_headers = {"x-forwarded-for": "192.0.2.77"}
     res = client.get("/api/rate-limit-status", headers=ip_headers)
     assert res.status_code == 200
     data = res.json()
-    assert data["maxUploads"] == 3
-    assert data["remainingUploads"] == 3
+    assert data["maxUploads"] == 2
+    assert data["windowHours"] == 24
+    assert data["remainingUploads"] == 2
     assert data["isRateLimited"] is False
+    assert data["limitScope"] == "ip"

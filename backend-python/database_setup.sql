@@ -166,11 +166,13 @@ $$;
 
 
 -- =========================================================================
--- IP Rate Limits Table
--- Stores a hashed record of each upload attempt for persistent weekly
--- rate limiting. The ip_hash column stores SHA-256(raw_ip) so we never
--- save real IP addresses. Old rows (> 7 days) are harmless and can be
--- cleaned up periodically.
+-- IP & Account Rate Limits Table
+-- Stores a hashed record of each upload attempt for persistent daily
+-- rate limiting (max 2 uploads per 24 hours per account and per IP address).
+-- The ip_hash column stores SHA-256(raw_ip) for IP buckets and
+-- SHA-256('account:' || user_id) for authenticated account buckets so we
+-- never store raw IPs or user IDs. Old rows (> 24 hours) are ignored by
+-- queries and can be cleaned up periodically.
 -- =========================================================================
 CREATE TABLE IF NOT EXISTS public.ip_rate_limits (
     id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
@@ -179,6 +181,7 @@ CREATE TABLE IF NOT EXISTS public.ip_rate_limits (
 );
 
 CREATE INDEX IF NOT EXISTS idx_ip_rate_limits_ip_hash ON public.ip_rate_limits (ip_hash);
+CREATE INDEX IF NOT EXISTS idx_ip_rate_limits_ip_hash_uploaded_at ON public.ip_rate_limits (ip_hash, uploaded_at);
 
 -- Enable Row Level Security
 ALTER TABLE public.ip_rate_limits ENABLE ROW LEVEL SECURITY;
@@ -189,5 +192,5 @@ DROP POLICY IF EXISTS "Service role full access" ON public.ip_rate_limits;
 CREATE POLICY "Service role full access" ON public.ip_rate_limits
     USING (true) WITH CHECK (true);
 
--- Optional: cleanup function to purge rows older than 8 days (run periodically via pg_cron or manually)
--- SELECT delete from public.ip_rate_limits WHERE uploaded_at < now() - interval '8 days';
+-- Optional: cleanup function to purge rows older than 2 days (run periodically via pg_cron or manually)
+-- DELETE FROM public.ip_rate_limits WHERE uploaded_at < now() - interval '2 days';

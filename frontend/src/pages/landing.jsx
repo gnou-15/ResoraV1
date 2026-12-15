@@ -5,6 +5,7 @@ import InteractiveBackground from "../components/InteractiveBackground";
 import PeekingMonster from "../components/PeekingMonster";
 import ParsingLoader from "../components/ParsingLoader";
 import { findExistingUserResume, saveResume, saveResumeToSupabase } from "../services/api";
+import { supabase } from "../services/supabase";
 import { decryptName } from "../services/encryption";
 import { hasSufficientContent } from "../data/defaultResume";
 
@@ -85,6 +86,8 @@ function getProfessionDisplayName(profession) {
   return PROFESSION_DISPLAY_NAMES[profession.toLowerCase()] || (profession.charAt(0).toUpperCase() + profession.slice(1));
 }
 
+const MAX_DAILY_UPLOADS = 2;
+
 function checkClientRateLimited() {
   try {
     const until = localStorage.getItem("resora-upload-rate-limit-until");
@@ -96,13 +99,37 @@ function checkClientRateLimited() {
 
 function getInitialRemainingUploads() {
   try {
-    const cached = localStorage.getItem("resora-remaining-uploads");
-    if (cached !== null && !isNaN(Number(cached))) return Number(cached);
     if (checkClientRateLimited()) return 0;
-    return 3;
+    const cached = localStorage.getItem("resora-remaining-uploads");
+    if (cached !== null && !isNaN(Number(cached))) {
+      return Math.min(MAX_DAILY_UPLOADS, Math.max(0, Number(cached)));
+    }
+    return MAX_DAILY_UPLOADS;
   } catch {
-    return 3;
+    return MAX_DAILY_UPLOADS;
   }
+}
+
+function formatResetCountdown(seconds) {
+  if (!seconds || seconds <= 0) return "";
+  if (seconds <= 60) return "less than a minute";
+  const hours = Math.floor(seconds / 3600);
+  const minutes = Math.ceil((seconds % 3600) / 60);
+  if (hours > 0 && minutes > 0) return `${hours}h ${minutes}m`;
+  if (hours > 0) return `${hours}h`;
+  return `${minutes}m`;
+}
+
+async function getUploadAuthHeaders() {
+  try {
+    const { data: { session } } = await supabase.auth.getSession();
+    if (session?.access_token) {
+      return { Authorization: `Bearer ${session.access_token}` };
+    }
+  } catch {
+    // Guest user or session lookup error
+  }
+  return {};
 }
 
 function DelayedTooltip({ title, description, children, disabled }) {
@@ -153,6 +180,8 @@ export default function Landing({ onSelect, onNavigate, isEmbedded, mascotMood, 
   const [showRateLimitModal, setShowRateLimitModal] = useState(false);
   const [isDailyRateLimited, setIsDailyRateLimited] = useState(checkClientRateLimited);
   const [remainingUploads, setRemainingUploads] = useState(getInitialRemainingUploads);
+  const [rateLimitResetSeconds, setRateLimitResetSeconds] = useState(0);
+  const [rateLimitReason, setRateLimitReason] = useState(null);
   const [localMood, setLocalMood] = useState("normal");
   const [existingResumeInfo, setExistingResumeInfo] = useState(() => {
     if (!user) return null;
@@ -173,26 +202,35 @@ export default function Landing({ onSelect, onNavigate, isEmbedded, mascotMood, 
   const [isSearchingNewRole, setIsSearchingNewRole] = useState(false);
   const inputRef = useRef(null);
 
-  // Proactively check rate limit status in the background on mount & window focus
+  // Proactively check daily rate limit status (per account & IP) on mount, auth change & window focus
   useEffect(() => {
     let isMounted = true;
     const checkQuota = async () => {
       try {
         const rawEnvBackend = import.meta.env.VITE_PYTHON_BACKEND_URL || "";
         const backendUrl = rawEnvBackend || "http://localhost:8000";
-        const res = await fetch(`${backendUrl.replace(/\/$/, "")}/api/rate-limit-status`).catch(() => null);
+        const authHeaders = await getUploadAuthHeaders();
+        const res = await fetch(`${backendUrl.replace(/\/$/, "")}/api/rate-limit-status`, {
+          headers: authHeaders,
+        }).catch(() => null);
         if (res && res.ok && isMounted) {
           const data = await res.json();
           if (data && typeof data.remainingUploads === "number") {
-            setRemainingUploads(data.remainingUploads);
-            try { localStorage.setItem("resora-remaining-uploads", String(data.remainingUploads)); } catch { /* ignore */ }
+            const clamped = Math.min(MAX_DAILY_UPLOADS, Math.max(0, data.remainingUploads));
+            setRemainingUploads(clamped);
+            try { localStorage.setItem("resora-remaining-uploads", String(clamped)); } catch { /* ignore */ }
           }
           if (data.isRateLimited) {
-            const resetMs = (data.resetSeconds || 86400) * 1000;
+            const resetSec = data.resetSeconds || 86400;
+            const resetMs = resetSec * 1000;
             localStorage.setItem("resora-upload-rate-limit-until", String(Date.now() + resetMs));
+            setRateLimitResetSeconds(resetSec);
+            setRateLimitReason(data.limitReason || null);
             setIsDailyRateLimited(true);
           } else {
             localStorage.removeItem("resora-upload-rate-limit-until");
+            setRateLimitResetSeconds(0);
+            setRateLimitReason(null);
             setIsDailyRateLimited(false);
           }
         }
@@ -207,7 +245,7 @@ export default function Landing({ onSelect, onNavigate, isEmbedded, mascotMood, 
       isMounted = false;
       window.removeEventListener("focus", checkQuota);
     };
-  }, []);
+  }, [user]);
 
   // Real-time synchronization for active resume hero prompt (Authenticated users only)
   useEffect(() => {
@@ -486,7 +524,14 @@ export default function Landing({ onSelect, onNavigate, isEmbedded, mascotMood, 
       };
       await saveResumeToSupabase(correctedResume, detectedProf, user.id);
     }
-    saveResume(correctedResume, detectedProf);
+    saveResume(correctedResume, detectedProf, user);
+    try {
+      const uploadPayload = JSON.stringify({ profession: detectedProf, resume: correctedResume });
+      sessionStorage.setItem("resora-uploaded-resume", uploadPayload);
+      localStorage.setItem("resora-uploaded-resume", uploadPayload);
+    } catch {
+      /* ignore storage errors */
+    }
     setHasUploadedResume(true);
     onSelect(detectedProf);
   };
@@ -539,6 +584,7 @@ export default function Landing({ onSelect, onNavigate, isEmbedded, mascotMood, 
       formData.append("file", file);
 
       const targetUrl = `${backendUrl.replace(/\/$/, "")}/api/parse-resume`;
+      const authHeaders = await getUploadAuthHeaders();
 
       // 30-second timeout to prevent hanging on slow Render cold starts
       const controller = new AbortController();
@@ -548,6 +594,7 @@ export default function Landing({ onSelect, onNavigate, isEmbedded, mascotMood, 
       try {
         res = await fetch(targetUrl, {
           method: "POST",
+          headers: authHeaders,
           body: formData,
           signal: controller.signal,
         });
@@ -557,13 +604,19 @@ export default function Landing({ onSelect, onNavigate, isEmbedded, mascotMood, 
 
       if (!res.ok) {
         const errJson = await res.json().catch(() => ({}));
-        if (res.status === 429 || (errJson.detail && String(errJson.detail).toLowerCase().includes("rate limit"))) {
+        const detailLower = String(errJson.detail || "").toLowerCase();
+        if (res.status === 429 || detailLower.includes("rate limit") || detailLower.includes("daily upload limit")) {
           setIsUploading(false);
           setUploadComplete(false);
           pendingTransitionRef.current = null;
-          localStorage.setItem("resora-upload-rate-limit-until", String(Date.now() + 86400000));
+          const retryAfterSec = Number(res.headers.get("Retry-After")) || 86400;
+          localStorage.setItem("resora-upload-rate-limit-until", String(Date.now() + retryAfterSec * 1000));
           localStorage.setItem("resora-remaining-uploads", "0");
           setRemainingUploads(0);
+          setRateLimitResetSeconds(retryAfterSec);
+          if (detailLower.includes("account and ip")) setRateLimitReason("both");
+          else if (detailLower.includes("per account")) setRateLimitReason("account");
+          else if (detailLower.includes("per ip")) setRateLimitReason("ip");
           setIsDailyRateLimited(true);
           setShowRateLimitModal(true);
           setSearchError("");
@@ -577,12 +630,15 @@ export default function Landing({ onSelect, onNavigate, isEmbedded, mascotMood, 
       // Proactively record if quota was updated on this successful upload
       if (data.rateLimit) {
         if (typeof data.rateLimit.remainingUploads === "number") {
-          setRemainingUploads(data.rateLimit.remainingUploads);
-          try { localStorage.setItem("resora-remaining-uploads", String(data.rateLimit.remainingUploads)); } catch { /* ignore */ }
+          const clamped = Math.min(MAX_DAILY_UPLOADS, Math.max(0, data.rateLimit.remainingUploads));
+          setRemainingUploads(clamped);
+          try { localStorage.setItem("resora-remaining-uploads", String(clamped)); } catch { /* ignore */ }
         }
         if (data.rateLimit.isRateLimited || data.rateLimit.remainingUploads === 0) {
-          const resetMs = (data.rateLimit.resetSeconds || 86400) * 1000;
-          localStorage.setItem("resora-upload-rate-limit-until", String(Date.now() + resetMs));
+          const resetSec = data.rateLimit.resetSeconds || 86400;
+          localStorage.setItem("resora-upload-rate-limit-until", String(Date.now() + resetSec * 1000));
+          setRateLimitResetSeconds(resetSec);
+          setRateLimitReason(data.rateLimit.limitReason || null);
           setIsDailyRateLimited(true);
         }
       }
@@ -622,8 +678,10 @@ export default function Landing({ onSelect, onNavigate, isEmbedded, mascotMood, 
       setIsUploading(false);
       setUploadComplete(false);
       pendingTransitionRef.current = null;
-      if (err.message && (err.message.includes("429") || err.message.toLowerCase().includes("rate limit") || err.message.toLowerCase().includes("maximum 5"))) {
+      if (err.message && (err.message.includes("429") || err.message.toLowerCase().includes("rate limit") || err.message.toLowerCase().includes("daily upload limit") || err.message.toLowerCase().includes("maximum 2"))) {
         localStorage.setItem("resora-upload-rate-limit-until", String(Date.now() + 86400000));
+        localStorage.setItem("resora-remaining-uploads", "0");
+        setRemainingUploads(0);
         setIsDailyRateLimited(true);
         setShowRateLimitModal(true);
         setSearchError("");
@@ -652,10 +710,9 @@ export default function Landing({ onSelect, onNavigate, isEmbedded, mascotMood, 
       return;
     }
 
-    // 1. Instant check: if state or local storage marks the client as rate limited
+    // 1. Instant check: if client cache still shows an active 24-hour rate-limit window
     const isCachedLimited = checkClientRateLimited();
-
-    if (isDailyRateLimited || isCachedLimited) {
+    if (isCachedLimited || (isDailyRateLimited && remainingUploads <= 0)) {
       setShowRateLimitModal(true);
       return;
     }
@@ -904,11 +961,11 @@ export default function Landing({ onSelect, onNavigate, isEmbedded, mascotMood, 
             onChange={handleFileUpload}
           />
           <DelayedTooltip
-            title="Weekly Upload Quota"
+            title="Daily Upload Quota"
             description={
               !hasUploadedResume ? (
                 <>
-                  <strong>{remainingUploads}/3 uploads remaining</strong> this week for your IP address.
+                  <strong>{remainingUploads}/{MAX_DAILY_UPLOADS} uploads remaining</strong> today ({user ? "per account & IP" : "per IP address"}, resets every 24 hours).
                 </>
               ) : null
             }
@@ -1025,11 +1082,20 @@ export default function Landing({ onSelect, onNavigate, isEmbedded, mascotMood, 
                 <line x1="12" y1="8" x2="12" y2="12" />
                 <line x1="12" y1="16" x2="12.01" y2="16" />
               </svg>
-              <span>Weekly Limit Reached</span>
+              <span>Daily Limit Reached</span>
             </div>
-            <h3 className="auth-gate-title">Weekly Upload Limit Reached</h3>
+            <h3 className="auth-gate-title">Daily Upload Limit Reached</h3>
             <p className="auth-gate-text">
-              You have reached your weekly allowance of <strong>3 resume uploads</strong> for this week. Your quota resets every 7 days.
+              You have reached your daily limit of <strong>2 resume uploads per 24 hours</strong>{" "}
+              {rateLimitReason === "account"
+                ? "for this account"
+                : rateLimitReason === "ip"
+                  ? "for this IP address"
+                  : "per account and IP address"}
+              .
+              {rateLimitResetSeconds > 0 && (
+                <> Your next upload unlocks in <strong>{formatResetCountdown(rateLimitResetSeconds)}</strong>.</>
+              )}
             </p>
             <div className="rate-limit-suggestion-box">
               <div className="rate-limit-suggestion-icon">💡</div>
