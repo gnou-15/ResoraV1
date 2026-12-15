@@ -1,4 +1,4 @@
-import { useState, useEffect, useRef } from "react";
+import { useState, useEffect, useLayoutEffect, useRef } from "react";
 import { createId, skillCategories } from "../data/defaultResume";
 import { PhoneField, LocationFields } from "./ContactFields";
 import { useDialog } from "../context/useDialog";
@@ -38,6 +38,81 @@ function Section({ title, hint, children, onAdd, addLabel, onRemoveSection, remo
   );
 }
 
+function AutoResizeTextarea({
+  value,
+  onChange,
+  placeholder,
+  rows = 1,
+  className = "",
+  readOnly,
+  allowNewlines = false,
+}) {
+  const ref = useRef(null);
+
+  const adjustHeight = () => {
+    const el = ref.current;
+    if (!el) return;
+    el.style.height = "auto";
+    const borderHeight = el.offsetHeight - el.clientHeight;
+    el.style.height = `${el.scrollHeight + borderHeight}px`;
+  };
+
+  useLayoutEffect(() => {
+    adjustHeight();
+  }, [value, rows]);
+
+  useEffect(() => {
+    const el = ref.current;
+    if (!el || typeof ResizeObserver === "undefined") return;
+    let lastWidth = el.clientWidth;
+    const observer = new ResizeObserver(() => {
+      if (el.clientWidth !== lastWidth) {
+        lastWidth = el.clientWidth;
+        adjustHeight();
+      }
+    });
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, []);
+
+  const handleKeyDown = (e) => {
+    if (!allowNewlines && e.key === "Enter") {
+      e.preventDefault();
+    }
+  };
+
+  const handleChange = (e) => {
+    const nextVal = allowNewlines
+      ? e.target.value
+      : e.target.value.replace(/[\r\n]+/g, " ");
+    onChange(nextVal);
+    adjustHeight();
+  };
+
+  const combinedClass = [
+    rows > 1 ? "auto-grow-textarea auto-grow-multiline" : "auto-grow-textarea",
+    className,
+  ]
+    .filter(Boolean)
+    .join(" ");
+
+  return (
+    <textarea
+      ref={ref}
+      value={value}
+      onChange={handleChange}
+      onKeyDown={handleKeyDown}
+      placeholder={placeholder}
+      rows={rows}
+      className={combinedClass}
+      readOnly={readOnly}
+      autoComplete="off"
+      data-lpignore="true"
+      data-form-type="other"
+    />
+  );
+}
+
 function Field({
   label,
   value,
@@ -45,46 +120,41 @@ function Field({
   type = "text",
   placeholder,
   rows,
+  autoGrow = false,
+  fullWidth = false,
   hint,
   error,
   readOnly,
 }) {
-  const Tag = rows ? "textarea" : "input";
-  const ref = useRef(null);
-
-  useEffect(() => {
-    if (rows && ref.current) {
-      ref.current.style.height = "auto";
-      ref.current.style.height = `${ref.current.scrollHeight}px`;
-    }
-  }, [value, rows]);
-
-  const handleChange = (e) => {
-    onChange(e.target.value);
-    if (rows && ref.current) {
-      ref.current.style.height = "auto";
-      ref.current.style.height = `${ref.current.scrollHeight}px`;
-    }
-  };
+  const useTextarea = Boolean(rows || autoGrow);
 
   return (
-    <label className="field">
+    <label className={fullWidth ? "field field-full" : "field"}>
       <span>{label}</span>
       {hint && <span className="field-hint">{hint}</span>}
-      <Tag
-        ref={rows ? ref : undefined}
-        type={rows ? undefined : type}
-        value={value}
-        onChange={handleChange}
-        placeholder={placeholder}
-        rows={rows}
-        className={error ? "input-error" : ""}
-        style={rows ? { overflow: "hidden" } : undefined}
-        readOnly={readOnly}
-        autoComplete="off"
-        data-lpignore="true"
-        data-form-type="other"
-      />
+      {useTextarea ? (
+        <AutoResizeTextarea
+          value={value}
+          onChange={onChange}
+          placeholder={placeholder}
+          rows={rows || 1}
+          allowNewlines={Boolean(rows && rows > 1)}
+          className={error ? "input-error" : ""}
+          readOnly={readOnly}
+        />
+      ) : (
+        <input
+          type={type}
+          value={value}
+          onChange={(e) => onChange(e.target.value)}
+          placeholder={placeholder}
+          className={error ? "input-error" : ""}
+          readOnly={readOnly}
+          autoComplete="off"
+          data-lpignore="true"
+          data-form-type="other"
+        />
+      )}
       {error && <span className="field-error-msg" style={{ color: "#dc2626", fontSize: "0.75rem", marginTop: "0.2rem" }}>{error}</span>}
     </label>
   );
@@ -98,11 +168,11 @@ function BulletList({ bullets, onChange, onAdd, onRemove, placeholder }) {
       </span>
       {bullets.map((bullet, i) => (
         <div key={i} className="bullet-row">
-          <input
-            type="text"
+          <AutoResizeTextarea
             value={bullet}
-            onChange={(e) => onChange(i, e.target.value)}
+            onChange={(val) => onChange(i, val)}
             placeholder={placeholder}
+            rows={1}
           />
           {bullets.length > 1 && (
             <button
@@ -477,6 +547,7 @@ function ResumeEditor({
           label="Headline"
           value={resume.headline}
           onChange={updateHeadline}
+          autoGrow
           placeholder={
             profession === "it" ? "Entry-Level Software Developer | Java, React, SQL, AWS" :
             profession === "healthcare" ? "Registered Nurse | ICU, BLS/ACLS Certified, Patient Care" :
@@ -601,6 +672,7 @@ function ResumeEditor({
                   label={label}
                   value={technicalSkills[key]}
                   onChange={(v) => updateTechnicalSkill(key, v)}
+                  autoGrow
                   placeholder=""
                 />
               );
@@ -612,6 +684,7 @@ function ResumeEditor({
               label="Key Skills"
               value={resume.skills || ""}
               onChange={(v) => updateField("skills", v)}
+              autoGrow
               placeholder={
                 profession === "healthcare" ? "Patient care, Vital signs monitoring, Electronic health records, Medication administration" :
                 profession === "education" ? "Lesson planning, Classroom management, Differentiated instruction, Assessment design" :
@@ -635,6 +708,7 @@ function ResumeEditor({
                   label="License / Registration"
                   value={resume.license || ""}
                   onChange={(v) => updateField("license", v)}
+                  autoGrow
                   placeholder="RN License / Nursing Registration"
                 />
                 <Section
@@ -659,6 +733,7 @@ function ResumeEditor({
                   label="Teaching Certificate"
                   value={resume.teacherCert || ""}
                   onChange={(v) => updateField("teacherCert", v)}
+                  autoGrow
                   placeholder="State Teaching License, TESOL Certification"
                 />
                 <Section
@@ -683,6 +758,7 @@ function ResumeEditor({
                   label="Management Certifications"
                   value={resume.managementCert || ""}
                   onChange={(v) => updateField("managementCert", v)}
+                  autoGrow
                   placeholder="PMP, Scrum Master, Six Sigma"
                 />
                 <Section
@@ -707,12 +783,14 @@ function ResumeEditor({
                   label="Engineering Software & Tools"
                   value={resume.engineeringTools || ""}
                   onChange={(v) => updateField("engineeringTools", v)}
+                  autoGrow
                   placeholder="AutoCAD, SolidWorks, MATLAB, ANSYS, LabVIEW"
                 />
                 <Field
                   label="Methodologies & Standards"
                   value={resume.engineeringMethods || ""}
                   onChange={(v) => updateField("engineeringMethods", v)}
+                  autoGrow
                   placeholder="Lean Manufacturing, Six Sigma, ISO 9001, FEA"
                 />
               </>
@@ -725,12 +803,14 @@ function ResumeEditor({
                   label="Accounting Software"
                   value={resume.accountingSoftware || ""}
                   onChange={(v) => updateField("accountingSoftware", v)}
+                  autoGrow
                   placeholder="QuickBooks, SAP, Xero, Excel (Advanced), Peachtree"
                 />
                 <Field
                   label="License / CPA"
                   value={resume.cpaLicense || ""}
                   onChange={(v) => updateField("cpaLicense", v)}
+                  autoGrow
                   placeholder="CPA, CMA, or equivalent license"
                 />
               </>
@@ -743,12 +823,14 @@ function ResumeEditor({
                   label="Regulatory Knowledge"
                   value={resume.regulatoryKnowledge || ""}
                   onChange={(v) => updateField("regulatoryKnowledge", v)}
+                  autoGrow
                   placeholder="CMTA, ASEAN Free Trade, WTO Valuation, HS Code Classification"
                 />
                 <Field
                   label="Compliance & Documentation"
                   value={resume.complianceSkills || ""}
                   onChange={(v) => updateField("complianceSkills", v)}
+                  autoGrow
                   placeholder="Import/Export permits, Customs bonds, Trade facilitation"
                 />
               </>
@@ -761,12 +843,14 @@ function ResumeEditor({
                   label="Safety Certifications"
                   value={resume.safetyCerts || ""}
                   onChange={(v) => updateField("safetyCerts", v)}
+                  autoGrow
                   placeholder="OSHA 30-Hour, NEBOSH, CSP, First Aid/CPR Instructor"
                 />
                 <Field
                   label="Safety Protocols & Standards"
                   value={resume.safetyProtocols || ""}
                   onChange={(v) => updateField("safetyProtocols", v)}
+                  autoGrow
                   placeholder="OSHA compliance, ISO 45001, Fire safety, PPE management"
                 />
               </>
@@ -779,12 +863,14 @@ function ResumeEditor({
                   label="Design Software"
                   value={resume.designTools || ""}
                   onChange={(v) => updateField("designTools", v)}
+                  autoGrow
                   placeholder="Figma, Adobe Photoshop, Illustrator, After Effects, InDesign"
                 />
                 <Field
                   label="Design Specialties"
                   value={resume.designSpecialties || ""}
                   onChange={(v) => updateField("designSpecialties", v)}
+                  autoGrow
                   placeholder="UI/UX Design, Brand Identity, Motion Graphics, Print Design"
                 />
               </>
@@ -797,12 +883,14 @@ function ResumeEditor({
                   label="Analytics & Visualization Tools"
                   value={resume.analyticsTools || ""}
                   onChange={(v) => updateField("analyticsTools", v)}
+                  autoGrow
                   placeholder="Python, R, SQL, Tableau, Power BI, Excel (Advanced)"
                 />
                 <Field
                   label="Data Techniques"
                   value={resume.dataTechniques || ""}
                   onChange={(v) => updateField("dataTechniques", v)}
+                  autoGrow
                   placeholder="Machine Learning, Regression, Clustering, A/B Testing, ETL"
                 />
               </>
@@ -815,12 +903,14 @@ function ResumeEditor({
                   label="CRM & Sales Tools"
                   value={resume.crmTools || ""}
                   onChange={(v) => updateField("crmTools", v)}
+                  autoGrow
                   placeholder="Salesforce, HubSpot, Pipedrive, LinkedIn Sales Navigator"
                 />
                 <Field
                   label="Sales Methodologies"
                   value={resume.salesMethods || ""}
                   onChange={(v) => updateField("salesMethods", v)}
+                  autoGrow
                   placeholder="SPIN Selling, Consultative Sales, MEDDIC, Solution Selling"
                 />
               </>
@@ -833,12 +923,14 @@ function ResumeEditor({
                   label="Clinical Tools & HRIS Systems"
                   value={resume.hrisTools || ""}
                   onChange={(v) => updateField("hrisTools", v)}
+                  autoGrow
                   placeholder="DSM-5, EHR/EMR (Epic), Workday, BambooHR, Assessment tools"
                 />
                 <Field
                   label="Behavioral & Organizational Competencies"
                   value={resume.hrCompetencies || ""}
                   onChange={(v) => updateField("hrCompetencies", v)}
+                  autoGrow
                   placeholder="Cognitive Behavioral Therapy (CBT), Crisis intervention, Case management, Labor laws, Talent acquisition"
                 />
               </>
@@ -882,18 +974,21 @@ function ResumeEditor({
                 label="School"
                 value={edu.school}
                 onChange={(v) => updateList("education", edu.id, "school", v)}
+                autoGrow
                 placeholder="State University"
               />
               <Field
                 label="Degree"
                 value={edu.degree}
                 onChange={(v) => updateList("education", edu.id, "degree", v)}
+                autoGrow
                 placeholder="B.S. Computer Science"
               />
               <Field
                 label="Field of Study"
                 value={edu.field}
                 onChange={(v) => updateList("education", edu.id, "field", v)}
+                autoGrow
                 placeholder="Computer Science"
               />
               <Field
@@ -913,6 +1008,7 @@ function ResumeEditor({
                 label="Distinctions"
                 value={edu.latinHonors || ""}
                 onChange={(v) => updateList("education", edu.id, "latinHonors", v)}
+                autoGrow
                 placeholder="Cum Laude, Dean's List"
               />
             </div>
@@ -920,6 +1016,7 @@ function ResumeEditor({
               label="Relevant Coursework"
               value={edu.coursework}
               onChange={(v) => updateList("education", edu.id, "coursework", v)}
+              autoGrow
               placeholder="Data Structures, Algorithms, Database Systems, Software Engineering"
             />
           </div>
@@ -1004,6 +1101,7 @@ function ResumeEditor({
                 }
                 value={proj.name}
                 onChange={(v) => updateList("projects", proj.id, "name", v)}
+                autoGrow
                 placeholder={
                   profession === "it" ? "Task Tracker API" :
                   profession === "healthcare" ? "City General Hospital" :
@@ -1037,6 +1135,7 @@ function ResumeEditor({
                 }
                 value={proj.link}
                 onChange={(v) => updateList("projects", proj.id, "link", v)}
+                autoGrow
                 placeholder={
                   profession === "it" ? "github.com/janedoe/task-tracker" :
                   profession === "healthcare" ? "Dr. Jane Smith, Lead MD" :
@@ -1065,6 +1164,8 @@ function ResumeEditor({
                 }
                 value={proj.stack}
                 onChange={(v) => updateList("projects", proj.id, "stack", v)}
+                autoGrow
+                fullWidth
                 placeholder={
                   profession === "it" ? "React, Node.js, PostgreSQL, Docker" :
                   profession === "healthcare" ? "Cardiology / ICU" :
@@ -1143,6 +1244,7 @@ function ResumeEditor({
                   onChange={(v) =>
                     updateList("achievements", ach.id, "title", v)
                   }
+                  autoGrow
                   placeholder="President, Developer Student Club"
                 />
                 <Field
@@ -1151,6 +1253,7 @@ function ResumeEditor({
                   onChange={(v) =>
                     updateList("achievements", ach.id, "organization", v)
                   }
+                  autoGrow
                   placeholder="University Name / Competition"
                 />
                 <Field
@@ -1159,6 +1262,7 @@ function ResumeEditor({
                   onChange={(v) =>
                     updateList("achievements", ach.id, "distinction", v)
                   }
+                  autoGrow
                   placeholder="3rd Place, Finalist, Honorable Mention"
                 />
                 <Field
@@ -1231,6 +1335,7 @@ function ResumeEditor({
                 label="Job Title"
                 value={exp.title}
                 onChange={(v) => updateList("experience", exp.id, "title", v)}
+                autoGrow
                 placeholder={
                   profession === "it" ? "Software Engineering Intern" :
                   profession === "healthcare" ? "Student Nurse / Clinical Intern" :
@@ -1251,6 +1356,7 @@ function ResumeEditor({
                 label={profession === "healthcare" ? "Hospital / Facility" : "Company"}
                 value={exp.company}
                 onChange={(v) => updateList("experience", exp.id, "company", v)}
+                autoGrow
                 placeholder={
                   profession === "it" ? "Tech Company Inc." :
                   profession === "healthcare" ? "City General Hospital" :
@@ -1371,6 +1477,7 @@ function ResumeEditor({
                 onChange={(v) =>
                   updateList("certifications", cert.id, "name", v)
                 }
+                autoGrow
                 placeholder={
                   profession === "healthcare" ? "BLS, ACLS, RN License" :
                   profession === "education" ? "Teaching Certificate, State Endorsement" :
@@ -1392,6 +1499,7 @@ function ResumeEditor({
                 onChange={(v) =>
                   updateList("certifications", cert.id, "issuer", v)
                 }
+                autoGrow
                 placeholder={
                   profession === "healthcare" ? "State Board / Hospital" :
                   profession === "education" ? "State Department / University" :
@@ -1481,6 +1589,7 @@ function ResumeEditor({
                   onChange={(v) =>
                     updateList("licenses", lic.id, "name", v)
                   }
+                  autoGrow
                   placeholder={
                     profession === "healthcare" ? "Registered Nurse (RN) License" :
                     profession === "education" ? "Professional Teacher License" :
@@ -1496,6 +1605,7 @@ function ResumeEditor({
                   onChange={(v) =>
                     updateList("licenses", lic.id, "issuer", v)
                   }
+                  autoGrow
                   placeholder="Professional Regulation Commission (PRC)"
                 />
                 <Field

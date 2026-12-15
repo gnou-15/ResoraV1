@@ -256,12 +256,32 @@
 
 .bullet-row {
   display: flex;
+  align-items: flex-start;
   gap: 0.5rem;
   margin-bottom: 0.5rem;
 }
 
-.bullet-row input {
+.bullet-row input,
+.bullet-row textarea {
   flex: 1;
+}
+
+.bullet-row .btn-sm {
+  margin-top: 0.35rem;
+  flex-shrink: 0;
+}
+
+textarea.auto-grow-textarea {
+  min-height: 0;
+  resize: none;
+  overflow: hidden;
+  line-height: 1.5;
+  overflow-wrap: break-word;
+  word-break: break-word;
+}
+
+textarea.auto-grow-textarea.auto-grow-multiline {
+  min-height: 80px;
 }
 
 .field-full {
