@@ -570,6 +570,10 @@ textarea.auto-grow-textarea.auto-grow-multiline {
   padding: 0;
 }
 
+.preview-entry-continued ul {
+  margin-top: 0;
+}
+
 .preview-entry li {
   margin-bottom: 0.05rem;
   font-size: 10pt;
@@ -945,6 +949,25 @@ select.input-error {
     width: 100% !important;
   }
 
+  .preview-container {
+    height: auto !important;
+    min-height: 0 !important;
+    max-height: none !important;
+    overflow: visible !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    width: 100% !important;
+  }
+
+  #resume-measurer {
+    display: none !important;
+  }
+
+  .preview-pages-container {
+    margin: 0 !important;
+    padding: 0 !important;
+  }
+
   .preview-wrapper {
     box-shadow: none !important;
     width: 8.5in !important;
@@ -970,6 +993,8 @@ select.input-error {
     background: white !important;
     page-break-after: always;
     break-after: page;
+    page-break-inside: avoid !important;
+    break-inside: avoid !important;
     overflow: hidden !important;
     box-sizing: border-box !important;
   }
@@ -993,12 +1018,10 @@ select.input-error {
     font-size: 16pt !important;
   }
 
-  .preview-section {
-    break-inside: avoid;
-  }
-
+  .preview-section,
   .preview-entry {
-    break-inside: avoid;
+    break-inside: auto !important;
+    page-break-inside: auto !important;
   }
 }
 

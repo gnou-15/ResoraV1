@@ -1,5 +1,6 @@
 import { useState, useEffect, useLayoutEffect, useRef } from "react";
 import { formatPhone, formatLocationShort } from "../utils/contactFormat";
+import { measureUnscaledBlockRects, paginateBlocks } from "../utils/resumePagination";
 
 function formatDateRange(start, end, current) {
   if (!start && !end) return "";
@@ -61,8 +62,9 @@ function ResumePreview({ resume, profession, onPageCountChange, isMobilePreviewA
   const [measureTrigger, setMeasureTrigger] = useState(0);
   const [measurerNode, setMeasurerNode] = useState(null);
   const lastResizeTimeRef = useRef(0);
+  const lastPagesKeyRef = useRef("");
 
-  // Monitor size / visibility changes on the hidden measurer
+  // Monitor size / visibility / font-load changes on the hidden measurer
   useEffect(() => {
     if (!measurerNode) return;
 
@@ -71,7 +73,18 @@ function ResumePreview({ resume, profession, onPageCountChange, isMobilePreviewA
     });
 
     resizeObserver.observe(measurerNode);
+
+    let cancelled = false;
+    if (document.fonts && document.fonts.ready) {
+      document.fonts.ready.then(() => {
+        if (!cancelled) {
+          setMeasureTrigger((prev) => prev + 1);
+        }
+      });
+    }
+
     return () => {
+      cancelled = true;
       resizeObserver.disconnect();
     };
   }, [measurerNode]);
@@ -459,13 +472,16 @@ function ResumePreview({ resume, profession, onPageCountChange, isMobilePreviewA
         render: () => <h2 key="projects-header" data-block-id="projects-header">{projectSectionTitle}</h2>
       });
       filledProjects.forEach((proj) => {
-        blocks.push({
-          id: `projects-${proj.id}`,
-          type: "entry",
-          section: "projects",
-          render: () => (
-            <div key={proj.id} className="preview-entry" data-block-id={`projects-${proj.id}`}>
-              <div className="entry-header">
+        const projBullets = (proj.bullets || []).filter(hasContent);
+        const entryId = `projects-${proj.id}`;
+        if (projBullets.length > 0) {
+          blocks.push({
+            id: `${entryId}-header`,
+            type: "entry-header",
+            section: "projects",
+            entryId,
+            render: () => (
+              <div key={`${entryId}-header`} className="entry-header" data-block-id={`${entryId}-header`}>
                 <div>
                   <h3>
                     {proj.name || "Project"}
@@ -478,16 +494,45 @@ function ResumePreview({ resume, profession, onPageCountChange, isMobilePreviewA
                   )}
                 </div>
               </div>
-              {proj.bullets.filter(hasContent).length > 0 && (
-                <ul>
-                  {proj.bullets.filter(hasContent).map((bullet, i) => (
-                    <li key={i}>{bullet}</li>
-                  ))}
-                </ul>
-              )}
-            </div>
-          )
-        });
+            ),
+          });
+          projBullets.forEach((bullet, i) => {
+            blocks.push({
+              id: `${entryId}-bullet-${i}`,
+              type: "entry-bullet",
+              section: "projects",
+              entryId,
+              render: () => (
+                <li key={`${entryId}-bullet-${i}`} data-block-id={`${entryId}-bullet-${i}`}>
+                  {bullet}
+                </li>
+              ),
+            });
+          });
+        } else {
+          blocks.push({
+            id: entryId,
+            type: "entry",
+            section: "projects",
+            render: () => (
+              <div key={proj.id} className="preview-entry" data-block-id={entryId}>
+                <div className="entry-header">
+                  <div>
+                    <h3>
+                      {proj.name || "Project"}
+                      {hasContent(proj.link) && ` | ${proj.link}`}
+                    </h3>
+                    {hasContent(proj.stack) && (
+                      <p className="entry-sub">
+                        <strong>Tech Stack:</strong> {proj.stack}
+                      </p>
+                    )}
+                  </div>
+                </div>
+              </div>
+            ),
+          });
+        }
       });
     }
   };
@@ -502,13 +547,16 @@ function ResumePreview({ resume, profession, onPageCountChange, isMobilePreviewA
         render: () => <h2 key="achievements-header" data-block-id="achievements-header">Achievements</h2>
       });
       sortedAchievements.forEach((ach) => {
-        blocks.push({
-          id: `achievements-${ach.id}`,
-          type: "entry",
-          section: "achievements",
-          render: () => (
-            <div key={ach.id} className="preview-entry" data-block-id={`achievements-${ach.id}`}>
-              <div className="entry-header">
+        const achBullets = (ach.bullets || []).filter(hasContent);
+        const entryId = `achievements-${ach.id}`;
+        if (achBullets.length > 0) {
+          blocks.push({
+            id: `${entryId}-header`,
+            type: "entry-header",
+            section: "achievements",
+            entryId,
+            render: () => (
+              <div key={`${entryId}-header`} className="entry-header" data-block-id={`${entryId}-header`}>
                 <div>
                   <h3>
                     {ach.title || "Achievement"}
@@ -522,16 +570,46 @@ function ResumePreview({ resume, profession, onPageCountChange, isMobilePreviewA
                   <span className="entry-date">{ach.date}</span>
                 )}
               </div>
-              {ach.bullets?.filter(hasContent).length > 0 && (
-                <ul>
-                  {ach.bullets.filter(hasContent).map((b, i) => (
-                    <li key={i}>{b}</li>
-                  ))}
-                </ul>
-              )}
-            </div>
-          )
-        });
+            ),
+          });
+          achBullets.forEach((b, i) => {
+            blocks.push({
+              id: `${entryId}-bullet-${i}`,
+              type: "entry-bullet",
+              section: "achievements",
+              entryId,
+              render: () => (
+                <li key={`${entryId}-bullet-${i}`} data-block-id={`${entryId}-bullet-${i}`}>
+                  {b}
+                </li>
+              ),
+            });
+          });
+        } else {
+          blocks.push({
+            id: entryId,
+            type: "entry",
+            section: "achievements",
+            render: () => (
+              <div key={ach.id} className="preview-entry" data-block-id={entryId}>
+                <div className="entry-header">
+                  <div>
+                    <h3>
+                      {ach.title || "Achievement"}
+                      {hasContent(ach.distinction) && ` — ${ach.distinction}`}
+                    </h3>
+                    {hasContent(ach.organization) && (
+                      <p className="entry-sub">{ach.organization}</p>
+                    )}
+                  </div>
+                  {hasContent(ach.date) && (
+                    <span className="entry-date">{ach.date}</span>
+                  )}
+                </div>
+              </div>
+            ),
+          });
+        }
       });
     }
   };
@@ -546,13 +624,16 @@ function ResumePreview({ resume, profession, onPageCountChange, isMobilePreviewA
         render: () => <h2 key="experience-header" data-block-id="experience-header">Experience</h2>
       });
       sortedExperience.forEach((exp) => {
-        blocks.push({
-          id: `experience-${exp.id}`,
-          type: "entry",
-          section: "experience",
-          render: () => (
-            <div key={exp.id} className="preview-entry" data-block-id={`experience-${exp.id}`}>
-              <div className="entry-header">
+        const expBullets = (exp.bullets || []).filter(hasContent);
+        const entryId = `experience-${exp.id}`;
+        if (expBullets.length > 0) {
+          blocks.push({
+            id: `${entryId}-header`,
+            type: "entry-header",
+            section: "experience",
+            entryId,
+            render: () => (
+              <div key={`${entryId}-header`} className="entry-header" data-block-id={`${entryId}-header`}>
                 <div>
                   <h3>{exp.title || "Job Title"}</h3>
                   <p className="entry-sub">
@@ -564,16 +645,44 @@ function ResumePreview({ resume, profession, onPageCountChange, isMobilePreviewA
                   {formatDateRange(exp.startDate, exp.endDate, exp.current)}
                 </span>
               </div>
-              {exp.bullets.filter(hasContent).length > 0 && (
-                <ul>
-                  {exp.bullets.filter(hasContent).map((bullet, i) => (
-                    <li key={i}>{bullet}</li>
-                  ))}
-                </ul>
-              )}
-            </div>
-          )
-        });
+            ),
+          });
+          expBullets.forEach((bullet, i) => {
+            blocks.push({
+              id: `${entryId}-bullet-${i}`,
+              type: "entry-bullet",
+              section: "experience",
+              entryId,
+              render: () => (
+                <li key={`${entryId}-bullet-${i}`} data-block-id={`${entryId}-bullet-${i}`}>
+                  {bullet}
+                </li>
+              ),
+            });
+          });
+        } else {
+          blocks.push({
+            id: entryId,
+            type: "entry",
+            section: "experience",
+            render: () => (
+              <div key={exp.id} className="preview-entry" data-block-id={entryId}>
+                <div className="entry-header">
+                  <div>
+                    <h3>{exp.title || "Job Title"}</h3>
+                    <p className="entry-sub">
+                      {exp.company}
+                      {hasContent(exp.location) && ` | ${exp.location}`}
+                    </p>
+                  </div>
+                  <span className="entry-date">
+                    {formatDateRange(exp.startDate, exp.endDate, exp.current)}
+                  </span>
+                </div>
+              </div>
+            ),
+          });
+        }
       });
     }
   };
@@ -647,7 +756,45 @@ function ResumePreview({ resume, profession, onPageCountChange, isMobilePreviewA
     buildLicensesBlocks();
   }
 
-  // Render Page Blocks & Group sections for consistent style cascades
+  // Render Page Blocks & Group sections + split entries cleanly for consistent style cascades
+  const renderSectionBlocks = (sectionBlocks) => {
+    const items = [];
+    let i = 0;
+    while (i < sectionBlocks.length) {
+      const block = sectionBlocks[i];
+      if (block.entryId) {
+        const entryId = block.entryId;
+        let headerBlock = null;
+        const bulletBlocks = [];
+        while (i < sectionBlocks.length && sectionBlocks[i].entryId === entryId) {
+          if (sectionBlocks[i].type === "entry-header") {
+            headerBlock = sectionBlocks[i];
+          } else {
+            bulletBlocks.push(sectionBlocks[i]);
+          }
+          i++;
+        }
+        items.push(
+          <div
+            key={`${entryId}-${headerBlock ? "start" : "cont"}`}
+            className={headerBlock ? "preview-entry" : "preview-entry preview-entry-continued"}
+          >
+            {headerBlock && headerBlock.render()}
+            {bulletBlocks.length > 0 && (
+              <ul>
+                {bulletBlocks.map((b) => b.render())}
+              </ul>
+            )}
+          </div>
+        );
+      } else {
+        items.push(block.render());
+        i++;
+      }
+    }
+    return items;
+  };
+
   const renderPageBlocks = (pageBlocks) => {
     const rendered = [];
     let currentSection = null;
@@ -660,7 +807,7 @@ function ResumePreview({ resume, profession, onPageCountChange, isMobilePreviewA
         } else {
           rendered.push(
             <section className="preview-section" key={secKey}>
-              {currentSectionBlocks.map((b) => b.render())}
+              {renderSectionBlocks(currentSectionBlocks)}
             </section>
           );
         }
@@ -681,90 +828,30 @@ function ResumePreview({ resume, profession, onPageCountChange, isMobilePreviewA
     return rendered;
   };
 
-  // Dynamic Layout measurement in useLayoutEffect
+  // Dynamic Layout measurement in useLayoutEffect using exact unscaled DOM rects
   useLayoutEffect(() => {
     if (!measurerNode) return;
 
-    const blockElements = measurerNode.querySelectorAll("[data-block-id]");
-    const heights = {};
-    let totalMeasuredHeight = 0;
-    
-    blockElements.forEach((el) => {
-      const blockId = el.getAttribute("data-block-id");
-      
-      const styles = window.getComputedStyle(el);
-      const marginTop = parseFloat(styles.marginTop) || 0;
-      const marginBottom = parseFloat(styles.marginBottom) || 0;
-      const h = el.offsetHeight + marginTop + marginBottom;
-      
-      heights[blockId] = h;
-      totalMeasuredHeight += h;
-    });
+    const { rects, maxContentHeight } = measureUnscaledBlockRects(measurerNode);
+    const totalMeasuredHeight = Object.values(rects).reduce((sum, r) => sum + r.height, 0);
 
     // If total measured height is 0, the elements might not be laid out or painted yet.
     if (totalMeasuredHeight === 0) {
       return;
     }
 
-    const PAGE_MAX_CONTENT_HEIGHT = 950; // Safety content threshold
-    const newPages = [];
-    let currentPageBlocks = [];
-    let currentPageHeight = 0;
-    let currentSectionName = null;
+    const newPages = paginateBlocks(blocks, rects, maxContentHeight);
+    const pagesSerialized = JSON.stringify(newPages.map((p) => p.map((b) => b.id)));
 
-    blocks.forEach((block) => {
-      const blockHeight = heights[block.id] || 0;
-      
-      let extraHeight = 0;
-      const blockSection = block.section || "header";
-      if (blockSection !== currentSectionName) {
-        if (blockSection !== "header") {
-          extraHeight += 6; // Section margin spacing
-        }
-      }
-
-      // fitting with orphan block protection
-      let canFit = true;
-      if (block.type === "section-header") {
-        const nextBlock = blocks.find(b => b.section === block.section && b.type !== "section-header");
-        const nextBlockHeight = nextBlock ? (heights[nextBlock.id] || 0) : 0;
-        if (currentPageHeight + blockHeight + nextBlockHeight + extraHeight > PAGE_MAX_CONTENT_HEIGHT) {
-          canFit = false;
-        }
-      } else {
-        if (currentPageHeight + blockHeight + extraHeight > PAGE_MAX_CONTENT_HEIGHT) {
-          canFit = false;
-        }
-      }
-
-      if (canFit && currentPageBlocks.length > 0) {
-        currentPageBlocks.push(block);
-        currentPageHeight += blockHeight + extraHeight;
-        currentSectionName = blockSection;
-      } else {
-        if (currentPageBlocks.length > 0) {
-          newPages.push(currentPageBlocks);
-        }
-        currentPageBlocks = [block];
-        currentPageHeight = blockHeight;
-        currentSectionName = blockSection;
-      }
-    });
-
-    if (currentPageBlocks.length > 0) {
-      newPages.push(currentPageBlocks);
-    }
-
-    const pagesSerialized = JSON.stringify(newPages.map(p => p.map(b => b.id)));
-    const currentSerialized = JSON.stringify(pages.map(p => p.map(b => b.id)));
-    
-    if (pagesSerialized !== currentSerialized) {
+    if (pagesSerialized !== lastPagesKeyRef.current) {
+      lastPagesKeyRef.current = pagesSerialized;
       setPages(newPages);
       if (onPageCountChange) {
         onPageCountChange(newPages.length);
       }
     }
-  }, [resume, profession, pages, onPageCountChange, measureTrigger, measurerNode]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [resume, profession, onPageCountChange, measureTrigger, measurerNode]);
 
   const handleDismissUnblur = () => {
     setIsBlurred(false);
