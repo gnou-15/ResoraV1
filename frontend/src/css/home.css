@@ -166,6 +166,25 @@
   opacity: 1;
 }
 
+.custom-skill-row {
+  display: flex;
+  align-items: center;
+  gap: 0.45rem;
+  margin-top: 0.45rem;
+}
+
+.custom-skill-input {
+  flex: 1;
+  font-size: 0.8rem !important;
+  padding: 0.35rem 0.65rem !important;
+  border-radius: 999px !important;
+}
+
+.custom-skill-add-btn {
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+
 /* (layout uses flex-wrap to size chips to content) */
 
 .section-header {

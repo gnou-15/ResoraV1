@@ -217,6 +217,7 @@ function ResumeEditor({
   const { achievements = [], userType } = resume;
 
   const [errors, setErrors] = useState({});
+  const [customSkillInputs, setCustomSkillInputs] = useState({});
   const [showLicensesSection, setShowLicensesSection] = useState(
     resume.licenses && resume.licenses.some(lic => lic.name || lic.issuer)
   );
@@ -277,55 +278,127 @@ function ResumeEditor({
       "TypeScript",
       "Python",
       "Java",
+      "C",
       "C++",
       "C#",
       "Go",
-      "Ruby",
+      "Rust",
       "PHP",
+      "Ruby",
       "SQL",
+      "HTML",
+      "CSS",
       "Swift",
       "Kotlin",
-      "Rust",
+      "Dart",
       "Scala",
+      "R",
+      "Bash",
+      "PowerShell",
     ],
     frameworks: [
       "React",
-      "Angular",
-      "Vue",
-      "Svelte",
       "Next.js",
+      "Vue",
       "Nuxt",
+      "Angular",
+      "Svelte",
+      "Tailwind CSS",
+      "Bootstrap",
+      "Node.js",
       "Express",
+      "NestJS",
+      "FastAPI",
       "Django",
       "Flask",
       "Spring Boot",
       ".NET",
+      "ASP.NET Core",
+      "Laravel",
       "Ruby on Rails",
+      "React Native",
+      "Flutter",
+      "GraphQL",
+      "PyTorch",
+      "TensorFlow",
+      "LangChain",
     ],
     tools: [
       "Git",
+      "GitHub",
+      "GitHub Actions",
+      "GitLab CI",
       "Docker",
       "Kubernetes",
       "Jenkins",
-      "GitHub Actions",
       "Terraform",
-      "Webpack",
-      "Vite",
-      "Babel",
+      "Ansible",
+      "Nginx",
       "CI/CD",
       "Linux",
+      "Vite",
+      "Webpack",
+      "Babel",
       "npm",
+      "pnpm",
+      "Bun",
+      "Postman",
+      "Jira",
+      "Figma",
+      "Jest",
+      "Vitest",
+      "Playwright",
+      "Pytest",
+      "Prometheus",
+      "Grafana",
     ],
     databases: [
       "PostgreSQL",
       "MySQL",
+      "MariaDB",
       "MongoDB",
       "Redis",
       "SQLite",
-      "Oracle",
       "SQL Server",
+      "Oracle",
+      "Supabase",
+      "Firestore",
+      "DynamoDB",
+      "Elasticsearch",
+      "Cassandra",
+      "Snowflake",
+      "Prisma",
     ],
-    cloud: ["AWS", "Azure", "GCP", "Firebase", "Heroku", "DigitalOcean"],
+    cloud: [
+      "AWS",
+      "Azure",
+      "GCP",
+      "Vercel",
+      "Cloudflare",
+      "Render",
+      "Netlify",
+      "Railway",
+      "Fly.io",
+      "Firebase",
+      "Heroku",
+      "DigitalOcean",
+      "Oracle Cloud",
+    ],
+  };
+
+  const handleAddCustomSkill = (categoryKey, selected) => {
+    const raw = (customSkillInputs[categoryKey] || "").trim();
+    if (!raw) return;
+    const newItems = raw
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean);
+    const existingLower = new Set(selected.map((s) => s.toLowerCase()));
+    const toAdd = newItems.filter((item) => !existingLower.has(item.toLowerCase()));
+    if (toAdd.length > 0) {
+      updateTechnicalSkill(categoryKey, [...selected, ...toAdd]);
+    }
+    setCustomSkillInputs((prev) => ({ ...prev, [categoryKey]: "" }));
   };
 
   const getArray = (key) => (Array.isArray(resume[key]) ? resume[key] : []);
@@ -635,12 +708,20 @@ function ResumeEditor({
                 : [];
 
               if (options.length > 0) {
+                const optionLower = new Set(options.map((o) => o.toLowerCase()));
+                const customSelected = selected.filter(
+                  (s) => s && !optionLower.has(String(s).toLowerCase())
+                );
+                const allChips = [...options, ...customSelected];
+
                 return (
                   <div key={key} className="field">
                     <span>{label}</span>
                     <div className="skill-checklist">
-                      {options.map((opt) => {
-                        const isSelected = selected.includes(opt);
+                      {allChips.map((opt) => {
+                        const isSelected = selected.some(
+                          (s) => String(s).toLowerCase() === opt.toLowerCase()
+                        );
                         return (
                           <button
                             key={opt}
@@ -649,7 +730,9 @@ function ResumeEditor({
                             aria-pressed={isSelected}
                             onClick={() => {
                               const next = isSelected
-                                ? selected.filter((l) => l !== opt)
+                                ? selected.filter(
+                                    (l) => String(l).toLowerCase() !== opt.toLowerCase()
+                                  )
                                 : [...selected, opt];
                               updateTechnicalSkill(key, next);
                             }}
@@ -661,6 +744,33 @@ function ResumeEditor({
                           </button>
                         );
                       })}
+                    </div>
+                    <div className="custom-skill-row">
+                      <input
+                        type="text"
+                        className="custom-skill-input"
+                        value={customSkillInputs[key] || ""}
+                        onChange={(e) =>
+                          setCustomSkillInputs((prev) => ({
+                            ...prev,
+                            [key]: e.target.value,
+                          }))
+                        }
+                        onKeyDown={(e) => {
+                          if (e.key === "Enter") {
+                            e.preventDefault();
+                            handleAddCustomSkill(key, selected);
+                          }
+                        }}
+                        placeholder={`Add custom ${label.toLowerCase()} (comma-separated)...`}
+                      />
+                      <button
+                        type="button"
+                        className="btn btn-ghost btn-sm custom-skill-add-btn"
+                        onClick={() => handleAddCustomSkill(key, selected)}
+                      >
+                        + Add
+                      </button>
                     </div>
                   </div>
                 );
