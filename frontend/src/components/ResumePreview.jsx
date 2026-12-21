@@ -419,13 +419,14 @@ function ResumePreview({ resume, profession, onPageCountChange, isMobilePreviewA
         section: "education",
         render: () => <h2 key="education-header" data-block-id="education-header">Education</h2>
       });
-      filledEducation.forEach((edu) => {
+      filledEducation.forEach((edu, eduIdx) => {
+        const eduBlockId = `education-${edu.id || "item"}-${eduIdx}`;
         blocks.push({
-          id: `education-${edu.id}`,
+          id: eduBlockId,
           type: "entry",
           section: "education",
           render: () => (
-            <div key={edu.id} className="preview-entry" data-block-id={`education-${edu.id}`}>
+            <div key={eduBlockId} className="preview-entry" data-block-id={eduBlockId}>
               <div className="entry-header">
                 <div>
                   <h3>
@@ -471,9 +472,9 @@ function ResumePreview({ resume, profession, onPageCountChange, isMobilePreviewA
         section: "projects",
         render: () => <h2 key="projects-header" data-block-id="projects-header">{projectSectionTitle}</h2>
       });
-      filledProjects.forEach((proj) => {
+      filledProjects.forEach((proj, projIdx) => {
         const projBullets = (proj.bullets || []).filter(hasContent);
-        const entryId = `projects-${proj.id}`;
+        const entryId = `projects-${proj.id || "item"}-${projIdx}`;
         if (projBullets.length > 0) {
           blocks.push({
             id: `${entryId}-header`,
@@ -546,9 +547,9 @@ function ResumePreview({ resume, profession, onPageCountChange, isMobilePreviewA
         section: "achievements",
         render: () => <h2 key="achievements-header" data-block-id="achievements-header">Achievements</h2>
       });
-      sortedAchievements.forEach((ach) => {
+      sortedAchievements.forEach((ach, achIdx) => {
         const achBullets = (ach.bullets || []).filter(hasContent);
-        const entryId = `achievements-${ach.id}`;
+        const entryId = `achievements-${ach.id || "item"}-${achIdx}`;
         if (achBullets.length > 0) {
           blocks.push({
             id: `${entryId}-header`,
@@ -623,9 +624,9 @@ function ResumePreview({ resume, profession, onPageCountChange, isMobilePreviewA
         section: "experience",
         render: () => <h2 key="experience-header" data-block-id="experience-header">Experience</h2>
       });
-      sortedExperience.forEach((exp) => {
+      sortedExperience.forEach((exp, expIdx) => {
         const expBullets = (exp.bullets || []).filter(hasContent);
-        const entryId = `experience-${exp.id}`;
+        const entryId = `experience-${exp.id || "item"}-${expIdx}`;
         if (expBullets.length > 0) {
           blocks.push({
             id: `${entryId}-header`,
@@ -696,13 +697,14 @@ function ResumePreview({ resume, profession, onPageCountChange, isMobilePreviewA
         section: "certifications",
         render: () => <h2 key="certifications-header" data-block-id="certifications-header">Certifications</h2>
       });
-      filledCerts.forEach((cert) => {
+      filledCerts.forEach((cert, certIdx) => {
+        const certBlockId = `certifications-${cert.id || "item"}-${certIdx}`;
         blocks.push({
-          id: `certifications-${cert.id}`,
+          id: certBlockId,
           type: "cert-line",
           section: "certifications",
           render: () => (
-            <p key={cert.id} className="cert-line" data-block-id={`certifications-${cert.id}`}>
+            <p key={certBlockId} className="cert-line" data-block-id={certBlockId}>
               <strong>{cert.name || "Certification"}</strong>
               {hasContent(cert.issuer) && ` — ${cert.issuer}`}
               {hasContent(cert.date) && ` (${cert.date})`}
@@ -722,13 +724,14 @@ function ResumePreview({ resume, profession, onPageCountChange, isMobilePreviewA
         section: "licenses",
         render: () => <h2 key="licenses-header" data-block-id="licenses-header">Licenses</h2>
       });
-      filledLicenses.forEach((lic) => {
+      filledLicenses.forEach((lic, licIdx) => {
+        const licBlockId = `licenses-${lic.id || "item"}-${licIdx}`;
         blocks.push({
-          id: `licenses-${lic.id}`,
+          id: licBlockId,
           type: "cert-line",
           section: "licenses",
           render: () => (
-            <p key={lic.id} className="cert-line" data-block-id={`licenses-${lic.id}`}>
+            <p key={licBlockId} className="cert-line" data-block-id={licBlockId}>
               <strong>{lic.name || "License"}</strong>
               {hasContent(lic.issuer) && ` — ${lic.issuer}`}
               {hasContent(lic.number) && ` | Lic No. ${lic.number}`}
