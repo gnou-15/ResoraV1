@@ -270,6 +270,16 @@ function Home({ profession, user, onBack, plan, onNavigateAuth }) {
               <span>Professional</span>
               <span>Student</span>
             </label>
+            <div className="ats-tooltip-bubble track-tooltip-bubble">
+              <h4>Student Mode</h4>
+              <p>
+                Includes <strong>school-related achievements</strong> (student orgs, competitions, honors &amp; awards) and places <strong>Education &amp; Projects</strong> first.
+              </p>
+              <h4>Professional Mode</h4>
+              <p>
+                <strong>Hides school-related achievements</strong> and leads with <strong>Work Experience</strong> first, keeping your resume focused on career history.
+              </p>
+            </div>
           </div>
           <div className="format-badge-container">
             <span className="format-badge">ATS Standard Format</span>

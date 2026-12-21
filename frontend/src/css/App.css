@@ -305,10 +305,16 @@
   border-color: transparent transparent rgba(255, 255, 255, 0.98) transparent;
 }
 
-.format-badge-container:hover .ats-tooltip-bubble {
+.format-badge-container:hover .ats-tooltip-bubble,
+.user-type-switch-wrapper:hover .track-tooltip-bubble {
   opacity: 1;
   pointer-events: auto;
   transform: translateX(-50%) translateY(14px);
+}
+
+.user-type-switch-wrapper:hover .track-hint-bubble {
+  opacity: 0 !important;
+  animation: none !important;
 }
 
 .ats-tooltip-bubble h4 {
