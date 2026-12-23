@@ -1,6 +1,8 @@
 # Resora v2.5.5
 
-> **Production Release v2.5.5** | High-performance, ATS-optimized resume engineering platform featuring a containerized **Nginx API Gateway & Load Balancer**, high-throughput **LLM Document Extraction Pipelines**, zero-knowledge **AES-256 client-side cryptography**, SHA-256 content-addressable memoization, multi-worker backend clustering, and an event-driven reactive state engine.
+> **Production Release v2.5.5** by [Nezer](https://www.daniel-mapano.dev/) | Live at [nezer-resora.com](https://nezer-resora.com)
+>
+> High-performance, ATS-optimized resume engineering platform featuring a containerized **Nginx API Gateway & Load Balancer**, high-throughput **Groq LLM Document Extraction Pipelines**, zero-knowledge **AES-256 client-side cryptography**, SHA-256 content-addressable memoization, multi-worker backend clustering, and an automated **CI/CD & Container Security Pipeline**.
 
 ---
 
@@ -8,11 +10,12 @@
 
 *   **Ingress & Gateway:** Nginx Reverse Proxy, `least_conn` Load Balancer, Gzip Compression, Rate Limiting, Keepalive Connection Pools
 *   **Frontend Client:** React 19, Vite 8, Modern ESNext, Modular Vanilla CSS Design System, Responsive Canvas Viewport Engine
-*   **Inference & Parser Microservice:** Python 3.11, FastAPI (ASGI), Uvicorn Multi-Worker Engine, Pydantic Schema Validation, PyPDF, Python-Docx, SHA-256 Hashing
+*   **Inference & Parser Microservice:** Python 3.11, FastAPI (ASGI), Uvicorn Multi-Worker Engine, Groq LLM API, Pydantic Schema Validation, PyPDF, Python-Docx, SHA-256 Hashing
 *   **Telemetry & Observability Microservice:** Node.js (v20), Express.js, Custom Latency Interceptors
-*   **Database & Auth Tier:** Supabase (PostgreSQL), Row Level Security (RLS) policies, PL/pgSQL Stored Procedures
+*   **Database & Auth Tier:** Supabase (PostgreSQL), Row Level Security (RLS) policies, Persistent Rate-Limit Storage, PL/pgSQL Stored Procedures
 *   **Cryptographic Layer:** CryptoJS (AES-256-CBC, PBKDF2 Key Derivation, SHA-256 Hashing), Zero-Trust Client Encryption
-*   **Infrastructure & Orchestration:** Docker, Docker Compose, Multi-Stage Builds, Isolated Bridge Network (`resora-net`)
+*   **Infrastructure & Orchestration:** Docker, Docker Compose, Multi-Stage Builds, Isolated Bridge Network (`resora-net`), Vercel & Render Hosting
+*   **CI/CD & Quality Gates:** GitHub Actions, Vitest, Jest & Supertest, Pytest, ESLint, Ruff, GitHub Container Registry (GHCR), Trivy Container Security Scanning
 
 ---
 
@@ -38,7 +41,7 @@
 * Built-in race-condition guards and optimistic updates ensure that manual user edits take strict precedence over cached upload payloads during navigation and session restores.
 
 ### 5. 🛡️ Sliding-Window Dual-Tier Rate Limiting & Abuse Prevention
-* Combines client-side sliding window tracking (3 uploads / week) with server-level Nginx rate zones (`30 req/s` with burst smoothing).
+* Enforces a strict **2 uploads / 24-hour rolling window** per authenticated account **and** per IP address (SHA-256 hashed and persisted in Supabase with automatic in-memory fallback), combined with server-level Nginx rate zones (`30 req/s` with `burst=20` smoothing).
 * Mitigates distributed denial-of-service (DoS) attempts, prevents compute exhaustion, and guards AI token quotas.
 
 ### 6. 📊 Asynchronous Stage-Driven Chunking Pipeline
@@ -59,16 +62,17 @@
 
 ```mermaid
 flowchart TD
-    Client["1,000+ Concurrent Clients (Web / Mobile)"] -->|Port 80 / 5173| NGINX["Nginx Load Balancer (least_conn)"]
+    Client["1,000+ Concurrent Clients - Web and Mobile"] -->|"Port 80 / 5173"| NGINX
 
-    subgraph DockerCluster["Resora Container Network (resora-net)"]
-        NGINX -->|Least Conn & Health Checked| PyCluster["FastAPI Microservice (Uvicorn Multi-Worker Cluster)"]
-        NGINX -->|Round Robin| NodeCluster["Node.js Observability Microservice"]
-        NGINX -->|Static Assets & SPA Fallback| FrontCluster["React 19 Vite Production Build (Nginx)"]
+    subgraph DockerCluster["Resora Container Network - resora-net"]
+        NGINX["Nginx Load Balancer - least_conn"]
+        NGINX -->|"Least Conn + Health Check"| PyCluster["FastAPI Microservice - Uvicorn Multi-Worker"]
+        NGINX -->|"Round Robin"| NodeCluster["Node.js Observability Microservice"]
+        NGINX -->|"Static Assets + SPA Fallback"| FrontCluster["React 19 Vite Production Build - Nginx"]
     end
 
-    PyCluster --> Supabase[("Supabase PostgreSQL (Encrypted RLS)")]
-    PyCluster --> AIInference["High-Speed Transformer Inference Pipeline"]
+    PyCluster --> Supabase[("Supabase PostgreSQL - Encrypted RLS")]
+    PyCluster --> AIInference["Groq LLM Inference Pipeline"]
 ```
 
 ---
@@ -127,11 +131,26 @@ npm run dev
 
 ---
 
-## ⌨️ Security & Accessibility Keybindings
-* `PrintScreen` / `Win + Shift + S` — Automatically engages layout privacy blur to guard sensitive resume details against unauthorized capture.
-* `Esc` (Escape) — Instantly clears modal overlay trees and restores viewport focus.
+## 🧪 Testing & CI/CD Pipeline
+
+### Run Tests Locally
+```bash
+# Frontend (ESLint + Vitest)
+cd frontend && npm run lint && npm test
+
+# Node.js Backend (Jest + Supertest)
+cd backend-node && npm test
+
+# Python Backend (Ruff + Pytest)
+cd backend-python && ruff check test_main.py && pytest
+```
+
+### Automated Pipelines (GitHub Actions)
+* **CI ([ci.yml](.github/workflows/ci.yml)):** Runs ESLint, Vitest, Production Vite Build, Jest, Ruff, Pytest, Docker Buildx image verification, and dependency vulnerability audits (`npm audit` & `pip-audit`).
+* **CD ([cd.yml](.github/workflows/cd.yml)):** Publishes versioned backend images to **GHCR**, scans containers with **Trivy**, runs live container health & `/api/parse-resume` smoke tests, triggers Render & Vercel deployments, and verifies `https://nezer-resora.com`.
 
 ---
 
-## 🍿 Demo & Preview
-https://github.com/user-attachments/assets/e39611a4-899b-480a-aa76-3e0512889d87
+## ⌨️ Security & Accessibility Keybindings
+* `PrintScreen` / `Win + Shift + S` — Automatically engages layout privacy blur to guard sensitive resume details against unauthorized capture.
+* `Esc` (Escape) — Instantly clears modal overlay trees and restores viewport focus.
